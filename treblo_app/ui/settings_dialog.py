@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from treblo_app.config import AppConfig
+from treblo_app.ui.theme import THEME_OPTIONS
+
+
+class PasswordLineEdit(QWidget):
+    """Password field with show/hide toggle (padrão UX)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        self.edit = QLineEdit()
+        self.edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit.setPlaceholderText("Senha da conta Treblo")
+
+        self.toggle = QToolButton()
+        self.toggle.setText("👁")
+        self.toggle.setCheckable(True)
+        self.toggle.setToolTip("Mostrar senha")
+        self.toggle.setFixedWidth(36)
+        self.toggle.toggled.connect(self._on_toggle)
+
+        row.addWidget(self.edit, 1)
+        row.addWidget(self.toggle)
+
+    def _on_toggle(self, checked: bool) -> None:
+        if checked:
+            self.edit.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.toggle.setText("🙈")
+            self.toggle.setToolTip("Ocultar senha")
+        else:
+            self.edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.toggle.setText("👁")
+            self.toggle.setToolTip("Mostrar senha")
+
+    def text(self) -> str:
+        return self.edit.text()
+
+    def setText(self, value: str) -> None:  # noqa: N802
+        self.edit.setText(value)
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.config = config
+        self.setWindowTitle("Configurações — Treblo Automator")
+        self.setMinimumWidth(540)
+
+        layout = QVBoxLayout(self)
+
+        appearance = QLabel("Aparência")
+        appearance.setStyleSheet("font-size: 14px; font-weight: 700;")
+        layout.addWidget(appearance)
+        appearance_form = QFormLayout()
+        self.theme_combo = QComboBox()
+        for label, value in THEME_OPTIONS:
+            self.theme_combo.addItem(label, value)
+        selected_theme = self.theme_combo.findData(config.theme)
+        self.theme_combo.setCurrentIndex(max(0, selected_theme))
+        self.theme_combo.setToolTip(
+            "O tema Corporativo também adapta as cores do site no navegador embutido."
+        )
+        appearance_form.addRow("Tema do app e site:", self.theme_combo)
+        layout.addLayout(appearance_form)
+
+        account = QLabel("Conta Treblo")
+        account.setStyleSheet("font-size: 14px; font-weight: 700;")
+        layout.addWidget(account)
+
+        account_form = QFormLayout()
+        self.email_input = QLineEdit(config.login_email)
+        self.email_input.setPlaceholderText("email@exemplo.com")
+        account_form.addRow("Usuário / E-mail:", self.email_input)
+
+        self.password_input = PasswordLineEdit()
+        self.password_input.setText(config.login_password)
+        account_form.addRow("Senha:", self.password_input)
+        layout.addLayout(account_form)
+
+        tip_login = QLabel(
+            "Login no Browser embutido (aba Browser). Lá o CAPTCHA aparece normalmente. "
+            "Depois clique em “Usar esta sessão”."
+        )
+        tip_login.setWordWrap(True)
+        tip_login.setStyleSheet("color: #8b93a7; font-size: 12px; padding-bottom: 8px;")
+        layout.addWidget(tip_login)
+
+        advanced = QLabel("Avançado")
+        advanced.setStyleSheet("font-size: 14px; font-weight: 700;")
+        layout.addWidget(advanced)
+
+        form = QFormLayout()
+
+        self.create_url_input = QLineEdit(config.create_url)
+        form.addRow("URL Create:", self.create_url_input)
+
+        dir_row = QHBoxLayout()
+        self.profile_input = QLineEdit(str(config.browser_profile_dir))
+        btn_dir = QPushButton("Escolher...")
+        btn_dir.clicked.connect(self._choose_dir)
+        dir_row.addWidget(self.profile_input)
+        dir_row.addWidget(btn_dir)
+        form.addRow("Perfil do navegador:", dir_row)
+
+        self.attach_cb = QCheckBox("Usar Chrome já aberto (perfil/login reais)")
+        self.attach_cb.setChecked(config.attach_existing_chrome)
+        form.addRow("", self.attach_cb)
+
+        self.cdp_input = QLineEdit(config.cdp_url)
+        self.cdp_input.setPlaceholderText("http://127.0.0.1:9222")
+        form.addRow("CDP (Chrome debug):", self.cdp_input)
+
+        self.chrome_cb = QCheckBox("Fallback: Google Chrome do sistema")
+        self.chrome_cb.setChecked(config.use_system_chrome)
+        form.addRow("", self.chrome_cb)
+
+        self.headless_cb = QCheckBox("Headless (não recomendado)")
+        self.headless_cb.setChecked(config.headless)
+        form.addRow("", self.headless_cb)
+
+        layout.addLayout(form)
+
+        tip = QLabel(
+            "Por padrão o app conecta no seu Chrome. Se ele já estiver aberto "
+            "sem porta de debug, reinicia o Chrome uma vez (mesmo perfil) e "
+            "continua. Fechar o app NÃO fecha o Chrome."
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #8b93a7; font-size: 12px;")
+        layout.addWidget(tip)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancelar")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("Salvar")
+        save.setObjectName("PrimaryButton")
+        save.clicked.connect(self._save)
+        btns.addWidget(cancel)
+        btns.addWidget(save)
+        layout.addLayout(btns)
+
+    def _choose_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(
+            self, "Pasta do perfil do navegador", self.profile_input.text()
+        )
+        if d:
+            self.profile_input.setText(d)
+
+    def _save(self) -> None:
+        self.config.theme = str(self.theme_combo.currentData())
+        self.config.login_email = self.email_input.text().strip()
+        self.config.login_password = self.password_input.text()
+        self.config.create_url = self.create_url_input.text().strip() or "https://treblo.com/create"
+        if self.profile_input.text().strip():
+            self.config.browser_profile_dir = Path(self.profile_input.text().strip())
+        self.config.attach_existing_chrome = self.attach_cb.isChecked()
+        self.config.cdp_url = self.cdp_input.text().strip() or "http://127.0.0.1:9222"
+        self.config.use_system_chrome = self.chrome_cb.isChecked()
+        self.config.headless = self.headless_cb.isChecked()
+        self.accept()

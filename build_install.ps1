@@ -20,13 +20,26 @@ $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\TrebloAutomator"
 $DistDir = Join-Path $Root "dist\TrebloAutomator"
 $ExeName = "TrebloAutomator.exe"
 
-Write-Host "==> Encerrando instancias em execucao..." -ForegroundColor Cyan
-Get-Process -Name "TrebloAutomator" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-# Mata tambem pelo caminho (travas de DLL na pasta de instalacao)
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-    Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -like '*TrebloAutomator*') } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Seconds 2
+function Stop-InstalledApp {
+    Write-Host "==> Encerrando instancias em execucao..." -ForegroundColor Cyan
+    # Repete para capturar subprocessos do WebEngine que encerram alguns
+    # milissegundos depois do processo principal.
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        Get-Process -Name "TrebloAutomator" -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.ExecutablePath -and
+                $_.ExecutablePath.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase)
+            } |
+            ForEach-Object {
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        Start-Sleep -Milliseconds 700
+    }
+}
+
+Stop-InstalledApp
 
 if (-not (Test-Path $VenvPython)) {
     Write-Host "==> Criando venv..." -ForegroundColor Cyan
@@ -55,6 +68,9 @@ if (-not (Test-Path (Join-Path $DistDir $ExeName))) {
 }
 
 Write-Host "==> Instalando em $InstallDir ..." -ForegroundColor Cyan
+# A compilacao pode levar minutos; encerra novamente caso o app tenha sido
+# reaberto durante esse intervalo.
+Stop-InstalledApp
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 # Limpa destino (mantem nada antigo)
 Get-ChildItem -Force $InstallDir -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -67,28 +83,41 @@ function New-Shortcut {
         [string]$ShortcutPath,
         [string]$TargetPath,
         [string]$WorkingDirectory,
-        [string]$Description
+        [string]$Description,
+        [string]$IconLocation
     )
     $wsh = New-Object -ComObject WScript.Shell
     $sc = $wsh.CreateShortcut($ShortcutPath)
     $sc.TargetPath = $TargetPath
     $sc.WorkingDirectory = $WorkingDirectory
     $sc.Description = $Description
+    if ($IconLocation) {
+        $sc.IconLocation = $IconLocation
+    }
     $sc.Save()
 }
 
 $Desktop = [Environment]::GetFolderPath("Desktop")
 $StartMenu = Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs"
 New-Item -ItemType Directory -Force -Path $StartMenu | Out-Null
+$IconPath = Join-Path $InstallDir "_internal\treblo_app\assets\treblo-mark.ico"
+if (-not (Test-Path $IconPath)) {
+    $IconPath = $ExePath
+}
 
 Write-Host "==> Criando atalhos..." -ForegroundColor Cyan
 New-Shortcut -ShortcutPath (Join-Path $Desktop "Treblo Automator.lnk") `
     -TargetPath $ExePath -WorkingDirectory $InstallDir `
-    -Description "Treblo Automator — automatiza o Treblo com plano anual"
+    -Description "Treblo Automator — automatiza o Treblo com plano anual" `
+    -IconLocation "$IconPath,0"
 
 New-Shortcut -ShortcutPath (Join-Path $StartMenu "Treblo Automator.lnk") `
     -TargetPath $ExePath -WorkingDirectory $InstallDir `
-    -Description "Treblo Automator — automatiza o Treblo com plano anual"
+    -Description "Treblo Automator — automatiza o Treblo com plano anual" `
+    -IconLocation "$IconPath,0"
+
+# Atualiza o cache visual dos atalhos sem depender do cache antigo do Explorer.
+ie4uinit.exe -show 2>$null
 
 # Uninstaller simples
 $UninstallPs1 = Join-Path $InstallDir "Uninstall.ps1"

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QApplication,
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from treblo_app.automation_service import AutomationService
+from treblo_app.branding import brand_asset
 from treblo_app.config import AppConfig
 from treblo_app.database import JobDB
 from treblo_app.ui.browser_panel_clean import BrowserPanel
@@ -29,7 +29,13 @@ from treblo_app.ui.farm_panel_v2 import FarmPanel
 from treblo_app.ui.history_panel import HistoryPanel
 from treblo_app.ui.project_player import ProjectPlayer
 from treblo_app.ui.settings_dialog import PasswordLineEdit, SettingsDialog
-from treblo_app.ui.theme import stylesheet_for
+from treblo_app.ui.theme import (
+    brand_mark_size,
+    is_discrete,
+    is_monochrome,
+    sidebar_width,
+    stylesheet_for,
+)
 
 
 class CollapsibleSection(QFrame):
@@ -74,8 +80,16 @@ class CollapsibleSection(QFrame):
         self._update_header()
         self.expanded_changed.emit(expanded)
 
+    def apply_appearance(self, theme_name: str) -> None:
+        self._discrete = is_discrete(theme_name)
+        self._update_header()
+
     def _update_header(self) -> None:
-        icon = "▼" if self._expanded else "▶"
+        discrete = getattr(self, "_discrete", False)
+        if discrete:
+            icon = "-" if self._expanded else "+"
+        else:
+            icon = "▼" if self._expanded else "▶"
         self.toggle.setText(f"{icon}  {self._title}")
         self.toggle.setToolTip(
             f"Recolher {self._title.lower()}"
@@ -86,6 +100,8 @@ class CollapsibleSection(QFrame):
 
 class FarmWorkspace(QWidget):
     """Área de trabalho dividida entre parâmetros e navegador persistente."""
+
+    hide_browser_requested = Signal()
 
     def __init__(
         self,
@@ -116,10 +132,18 @@ class FarmWorkspace(QWidget):
 
         browser_toolbar = QHBoxLayout()
         browser_toolbar.setContentsMargins(8, 0, 2, 0)
-        browser_title = QLabel("Navegador Treblo")
-        browser_title.setStyleSheet("font-weight: 700; color: #c8d0e3;")
-        browser_toolbar.addWidget(browser_title)
+        self.browser_title = QLabel("Navegador Treblo")
+        self.browser_title.setObjectName("StatusStrong")
+        browser_toolbar.addWidget(self.browser_title)
         browser_toolbar.addStretch()
+
+        self.toggle_browser = QPushButton("Esconder navegador")
+        self.toggle_browser.setToolTip(
+            "Ocultar o navegador e ampliar o player"
+        )
+        self.toggle_browser.setMinimumWidth(130)
+        self.toggle_browser.clicked.connect(self.hide_browser_requested.emit)
+        browser_toolbar.addWidget(self.toggle_browser)
 
         self.toggle_parameters = QPushButton("◀  Recolher parâmetros")
         self.toggle_parameters.setToolTip(
@@ -128,6 +152,8 @@ class FarmWorkspace(QWidget):
         self.toggle_parameters.setMinimumWidth(170)
         self.toggle_parameters.clicked.connect(self.toggle_parameters_panel)
         browser_toolbar.addWidget(self.toggle_parameters)
+        self._parameters_collapsed = False
+        self._discrete = False
         browser_layout.addLayout(browser_toolbar)
         browser_layout.addWidget(self.browser_panel, 1)
 
@@ -140,13 +166,25 @@ class FarmWorkspace(QWidget):
     def toggle_parameters_panel(self) -> None:
         self.set_parameters_collapsed(self.farm_panel.isVisible())
 
+    def apply_appearance(self, theme_name: str) -> None:
+        self._discrete = is_discrete(theme_name)
+        self.browser_title.setText(
+            "Navegador" if self._discrete else "Navegador Treblo"
+        )
+        self.toggle_browser.setText(
+            "Ocultar" if self._discrete else "Esconder navegador"
+        )
+        self.toggle_browser.setMinimumWidth(72 if self._discrete else 130)
+        self.toggle_parameters.setMinimumWidth(110 if self._discrete else 170)
+        self._refresh_parameters_toggle()
+
     def set_parameters_collapsed(self, collapsed: bool) -> None:
+        self._parameters_collapsed = bool(collapsed)
         if collapsed:
             sizes = self.splitter.sizes()
             if sizes and sizes[0] > 0:
                 self._last_parameters_width = sizes[0]
             self.farm_panel.hide()
-            self.toggle_parameters.setText("▶  Mostrar parâmetros")
             self.toggle_parameters.setToolTip(
                 "Mostrar novamente os parâmetros do Farm"
             )
@@ -155,9 +193,19 @@ class FarmWorkspace(QWidget):
             total = max(sum(self.splitter.sizes()), 900)
             left = min(max(self._last_parameters_width, 390), total - 440)
             self.splitter.setSizes([left, max(440, total - left)])
-            self.toggle_parameters.setText("◀  Recolher parâmetros")
             self.toggle_parameters.setToolTip(
                 "Recolher os parâmetros e ampliar o navegador"
+            )
+        self._refresh_parameters_toggle()
+
+    def _refresh_parameters_toggle(self) -> None:
+        if self._parameters_collapsed:
+            self.toggle_parameters.setText(
+                "Params" if self._discrete else "▶  Mostrar parâmetros"
+            )
+        else:
+            self.toggle_parameters.setText(
+                "Recolher" if self._discrete else "◀  Recolher parâmetros"
             )
 
 
@@ -192,10 +240,12 @@ class MainWindow(QMainWindow):
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        self._root_layout = root
+        self._browser_hidden = False
+        self._player_sidebar_index = -1
 
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(270)
         self.sidebar = sidebar
         sb = QVBoxLayout(sidebar)
         sb.setContentsMargins(14, 16, 14, 16)
@@ -207,19 +257,9 @@ class MainWindow(QMainWindow):
         brand_row.setContentsMargins(2, 0, 0, 0)
         brand_row.setSpacing(10)
 
-        brand_mark = QLabel()
-        brand_mark.setObjectName("BrandMark")
-        brand_mark.setFixedSize(48, 48)
-        mark_path = Path(__file__).resolve().parents[1] / "assets" / "treblo-mark.png"
-        mark = QPixmap(str(mark_path))
-        brand_mark.setPixmap(
-            mark.scaled(
-                48,
-                48,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        )
+        self.brand_mark = QLabel()
+        self.brand_mark.setObjectName("BrandMark")
+        self._brand_mark_source = QPixmap(str(brand_asset("treblo-mark.png")))
 
         brand_text = QWidget()
         brand_text_layout = QVBoxLayout(brand_text)
@@ -231,7 +271,7 @@ class MainWindow(QMainWindow):
         brand_product.setObjectName("BrandProduct")
         brand_text_layout.addWidget(brand)
         brand_text_layout.addWidget(brand_product)
-        brand_row.addWidget(brand_mark)
+        brand_row.addWidget(self.brand_mark)
         brand_row.addWidget(brand_text)
         brand_row.addStretch()
 
@@ -246,14 +286,9 @@ class MainWindow(QMainWindow):
         nav_layout.setSpacing(3)
 
         self.nav_buttons: list[QPushButton] = []
-        nav_items = (
-            ("🌐  Browser / Login", 0),
-            ("✨  Criar (tags + lyrics)", 1),
-            ("🥁  Farm Samba/#", 2),
-            ("📚  Histórico", 3),
-        )
-        for label, idx in nav_items:
-            btn = QPushButton(label)
+        self._nav_targets = (0, 1, 2, 3)
+        for idx in self._nav_targets:
+            btn = QPushButton()
             btn.setObjectName("NavButton")
             btn.clicked.connect(lambda _=False, i=idx: self._switch_page(i))
             nav_layout.addWidget(btn)
@@ -291,24 +326,24 @@ class MainWindow(QMainWindow):
         self.status_label = QLabel(
             "Sessão: pronta" if self._session_ready else "Sessão: faça login no Browser"
         )
-        self.status_label.setStyleSheet("font-weight: 600; color: #fff;")
+        self.status_label.setObjectName("StatusStrong")
         self.status_sub = QLabel(
             "1) Login no Browser  2) Sessão salva auto  3) Farm"
         )
-        self.status_sub.setStyleSheet("font-size: 11px; color: #8b93a7;")
+        self.status_sub.setObjectName("MutedText")
         self.status_sub.setWordWrap(True)
         sc.addWidget(self.status_label)
         sc.addWidget(self.status_sub)
         self.status_section = CollapsibleSection("Status da sessão", status_body)
         sb.addWidget(self.status_section)
 
-        btn_login = QPushButton("🌐 Abrir Login embutido")
-        btn_login.clicked.connect(self.open_login)
-        sb.addWidget(btn_login)
+        self.btn_login = QPushButton()
+        self.btn_login.clicked.connect(self.open_login)
+        sb.addWidget(self.btn_login)
 
-        btn_settings = QPushButton("⚙ Configurações")
-        btn_settings.clicked.connect(self.open_settings)
-        sb.addWidget(btn_settings)
+        self.btn_settings = QPushButton()
+        self.btn_settings.clicked.connect(self.open_settings)
+        sb.addWidget(self.btn_settings)
 
         root.addWidget(sidebar)
 
@@ -336,16 +371,32 @@ class MainWindow(QMainWindow):
         player_spacer = sb.takeAt(player_slot_index)
         del player_spacer
         self.project_player = ProjectPlayer(self.browser_panel)
+        self._player_sidebar_index = player_slot_index
         sb.insertWidget(player_slot_index, self.project_player, 1)
+        self.player_placeholder = QLabel("Player ampliado →")
+        self.player_placeholder.setObjectName("MutedText")
+        self.player_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.player_placeholder.hide()
         self.create_panel = CreateAutomationPanel()
         self.farm_panel = FarmPanel()
         self.history_panel = HistoryPanel()
         self.farm_workspace = FarmWorkspace(self.farm_panel, self.browser_panel)
 
+        self.player_stage = QFrame()
+        self.player_stage.setObjectName("PlayerStage")
+        player_stage_layout = QVBoxLayout(self.player_stage)
+        player_stage_layout.setContentsMargins(12, 12, 12, 12)
+        player_stage_layout.setSpacing(8)
+        stage_hint = QLabel("Navegador oculto — player em tela ampla")
+        stage_hint.setObjectName("MutedText")
+        self.player_stage_hint = stage_hint
+        player_stage_layout.addWidget(stage_hint)
+
         self.stack = QStackedWidget()
         self.stack.addWidget(self.farm_workspace)
         self.stack.addWidget(self.create_panel)
         self.stack.addWidget(self.history_panel)
+        self.stack.addWidget(self.player_stage)
         root.addWidget(self.stack, 1)
 
         self.browser_panel.session_ready.connect(self._on_embedded_session_ready)
@@ -356,25 +407,172 @@ class MainWindow(QMainWindow):
         self.history_panel.refresh_requested.connect(self.reload_history)
         self.history_panel.delete_requested.connect(self._delete_job)
         self.history_panel.rerun_requested.connect(self._rerun_job)
+        self.farm_workspace.hide_browser_requested.connect(
+            lambda: self.set_browser_visible(False)
+        )
+        self.project_player.show_browser_requested.connect(
+            lambda: self.set_browser_visible(True)
+        )
 
         self._restore_ui_preferences()
         self._connect_preference_persistence()
+        self.apply_appearance(self.config.theme)
         self._switch_page(self._last_nav_index)
         self.farm_workspace.set_parameters_collapsed(
             self._setting_bool("farm_parameters_collapsed", True)
         )
+        if self._setting_bool("browser_hidden", False):
+            self.set_browser_visible(False)
         self.reload_history()
+
+    def apply_appearance(self, theme_name: str) -> None:
+        """Ajusta tipografia, ícones e densidade conforme o modo escolhido."""
+        discrete = is_discrete(theme_name)
+        mono = is_monochrome(theme_name)
+        mark_size = brand_mark_size(theme_name)
+        self.sidebar.setFixedWidth(sidebar_width(theme_name))
+
+        self.brand_mark.setFixedSize(mark_size, mark_size)
+        if not self._brand_mark_source.isNull():
+            mark = self._brand_mark_source.scaled(
+                mark_size,
+                mark_size,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            if mono:
+                mark = self._to_grayscale(mark)
+            self.brand_mark.setPixmap(mark)
+
+        nav_labels = (
+            (
+                "Browser / Login",
+                "Criar",
+                "Farm",
+                "Histórico",
+            )
+            if discrete
+            else (
+                "🌐  Browser / Login",
+                "✨  Criar (tags + lyrics)",
+                "🥁  Farm Samba/#",
+                "📚  Histórico",
+            )
+        )
+        for button, label in zip(self.nav_buttons, nav_labels):
+            button.setText(label)
+
+        self.btn_login.setText("Login" if discrete else "🌐 Abrir Login embutido")
+        self.btn_settings.setText("Config." if discrete else "⚙ Configurações")
+
+        for panel in (
+            self.create_panel,
+            self.farm_panel,
+            self.history_panel,
+            self.project_player,
+            self.farm_workspace,
+            self.nav_section,
+            self.account_section,
+            self.status_section,
+            self.password_input,
+        ):
+            apply = getattr(panel, "apply_appearance", None)
+            if callable(apply):
+                apply(theme_name)
+
+        # Margens laterais mais contidas no modo discreto.
+        margins = (10, 10, 10, 10) if discrete else (14, 16, 14, 16)
+        self.sidebar.layout().setContentsMargins(*margins)
+        self.sidebar.layout().setSpacing(4 if discrete else 6)
+        self._refresh_sidebar_toggle()
+        self.player_stage_hint.setText(
+            "Navegador oculto" if discrete else "Navegador oculto — player em tela ampla"
+        )
+        self.player_placeholder.setText("Player →" if discrete else "Player ampliado →")
+
+    def set_browser_visible(self, visible: bool) -> None:
+        """Mostra/oculta o navegador; com navegador oculto o player ocupa a área principal."""
+        visible = bool(visible)
+        hidden = not visible
+        if self._browser_hidden == hidden and (
+            (hidden and self.project_player.parent() is self.player_stage)
+            or (visible and self.project_player.parent() is self.sidebar)
+        ):
+            return
+
+        self._browser_hidden = hidden
+        sb = self.sidebar.layout()
+        assert isinstance(sb, QVBoxLayout)
+
+        if hidden:
+            index = sb.indexOf(self.project_player)
+            if index >= 0:
+                self._player_sidebar_index = index
+                sb.removeWidget(self.project_player)
+                self.player_placeholder.show()
+                sb.insertWidget(index, self.player_placeholder, 0)
+            stage_layout = self.player_stage.layout()
+            assert isinstance(stage_layout, QVBoxLayout)
+            if self.project_player.parent() is not self.player_stage:
+                stage_layout.addWidget(self.project_player, 1)
+            self.project_player.set_expanded_mode(True)
+            self.stack.setCurrentWidget(self.player_stage)
+        else:
+            stage_layout = self.player_stage.layout()
+            if isinstance(stage_layout, QVBoxLayout):
+                stage_layout.removeWidget(self.project_player)
+            placeholder_index = sb.indexOf(self.player_placeholder)
+            if placeholder_index >= 0:
+                sb.removeWidget(self.player_placeholder)
+                self.player_placeholder.hide()
+                insert_at = placeholder_index
+            else:
+                insert_at = max(0, self._player_sidebar_index)
+            sb.insertWidget(insert_at, self.project_player, 1)
+            self.project_player.set_expanded_mode(False)
+            page_map = {0: 0, 1: 1, 2: 0, 3: 2}
+            self.stack.setCurrentIndex(page_map.get(self._last_nav_index, 0))
+
+        self._schedule_preferences_save()
+
+    @staticmethod
+    def _to_grayscale(pixmap: QPixmap) -> QPixmap:
+        source = pixmap.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        gray = QImage(source.size(), QImage.Format.Format_ARGB32)
+        for y in range(source.height()):
+            for x in range(source.width()):
+                pixel = source.pixelColor(x, y)
+                luma = int(
+                    0.299 * pixel.red()
+                    + 0.587 * pixel.green()
+                    + 0.114 * pixel.blue()
+                )
+                pixel.setRed(luma)
+                pixel.setGreen(luma)
+                pixel.setBlue(luma)
+                gray.setPixelColor(x, y, pixel)
+        return QPixmap.fromImage(gray)
 
     def _toggle_sidebar(self) -> None:
         collapsed = self.sidebar.isVisible()
         self.sidebar.setVisible(not collapsed)
-        self.sidebar_toggle.setText("▶" if collapsed else "◀")
+        self._refresh_sidebar_toggle(collapsed)
+        self._schedule_preferences_save()
+
+    def _refresh_sidebar_toggle(self, collapsed: bool | None = None) -> None:
+        if collapsed is None:
+            collapsed = not self.sidebar.isVisible()
+        discrete = is_discrete(self.config.theme)
+        if discrete:
+            self.sidebar_toggle.setText(">" if collapsed else "<")
+        else:
+            self.sidebar_toggle.setText("▶" if collapsed else "◀")
         self.sidebar_toggle.setToolTip(
             "Mostrar a barra lateral"
             if collapsed
             else "Recolher a barra lateral e ampliar o navegador"
         )
-        self._schedule_preferences_save()
+        self.sidebar_toggle.setFixedSize(20 if discrete else 26, 34 if discrete else 42)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._save_ui_preferences()
@@ -402,6 +600,10 @@ class MainWindow(QMainWindow):
 
     def _switch_page(self, index: int) -> None:
         self._last_nav_index = index
+        was_hidden = self._browser_hidden
+        if was_hidden:
+            # Navegação de seção restaura o navegador / área principal.
+            self.set_browser_visible(True)
         page_map = {0: 0, 1: 1, 2: 0, 3: 2}
         self.stack.setCurrentIndex(page_map[index])
         if index == 0:
@@ -420,6 +622,7 @@ class MainWindow(QMainWindow):
             app = QApplication.instance()
             if app is not None:
                 app.setStyleSheet(stylesheet_for(self.config.theme))
+            self.apply_appearance(self.config.theme)
             self.browser_panel.set_theme(self.config.theme)
             self._apply_config_to_service()
             self.email_input.setText(self.config.login_email)
@@ -492,8 +695,7 @@ class MainWindow(QMainWindow):
 
         if self._setting_bool("sidebar_collapsed", False):
             self.sidebar.hide()
-            self.sidebar_toggle.setText("▶")
-            self.sidebar_toggle.setToolTip("Mostrar a barra lateral")
+            self._refresh_sidebar_toggle(True)
 
         self.nav_section.set_expanded(
             not self._setting_bool("nav_section_collapsed", False)
@@ -573,6 +775,7 @@ class MainWindow(QMainWindow):
                 or self.project_player.preferred_project_id
                 or ""
             ),
+            "browser_hidden": self._browser_hidden,
         }
         for key, value in values.items():
             self.config.set_value(key, value)
@@ -591,6 +794,7 @@ class MainWindow(QMainWindow):
     def open_login(self) -> None:
         self.config.login_email = self.email_input.text().strip()
         self.config.login_password = self.password_input.text()
+        self.set_browser_visible(True)
         self._switch_page(0)
         self.status_label.setText("Sessão: login manual no Browser")
         self.status_sub.setText(

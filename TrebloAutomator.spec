@@ -24,6 +24,7 @@ a = Analysis(
         "websocket",
         "greenlet",
         "treblo_app",
+        "treblo_app.branding",
         "treblo_app.automator",
         "treblo_app.automation_service",
         "treblo_app.config",

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings
 
-from treblo_app.ui.theme import DEFAULT_THEME, THEME_STYLESHEETS
+from treblo_app.ui.theme import DEFAULT_THEME, normalize_theme
 
 APP_NAME = "Treblo Automator"
 ORG_NAME = "STribo"
@@ -185,14 +185,11 @@ class AppConfig:
     @property
     def theme(self) -> str:
         value = str(self._settings.value("appearance/theme", DEFAULT_THEME) or "")
-        return value if value in THEME_STYLESHEETS else DEFAULT_THEME
+        return normalize_theme(value)
 
     @theme.setter
     def theme(self, value: str) -> None:
-        self._settings.setValue(
-            "appearance/theme",
-            value if value in THEME_STYLESHEETS else DEFAULT_THEME,
-        )
+        self._settings.setValue("appearance/theme", normalize_theme(value))
         self._settings.sync()
 
     def value(self, key: str, default=None):

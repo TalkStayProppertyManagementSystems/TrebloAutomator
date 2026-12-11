@@ -47,9 +47,9 @@ QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, Tr
 
 from PySide6.QtWebEngineCore import QWebEngineProfile  # noqa: F401
 from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from treblo_app.branding import brand_icon
 from treblo_app.config import AppConfig
 from treblo_app.ui.main_window import MainWindow
 from treblo_app.ui.theme import stylesheet_for
@@ -59,9 +59,9 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Treblo Automator")
     app.setOrganizationName("STribo")
-    app.setWindowIcon(
-        QIcon(str(Path(__file__).resolve().parent / "treblo_app" / "assets" / "treblo-mark.png"))
-    )
+    icon = brand_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     app.setStyleSheet(stylesheet_for(AppConfig().theme))
 
     try:
@@ -76,6 +76,8 @@ def main() -> int:
         return 1
 
     window = MainWindow()
+    if not icon.isNull():
+        window.setWindowIcon(icon)
     window.show()
     return app.exec()
 

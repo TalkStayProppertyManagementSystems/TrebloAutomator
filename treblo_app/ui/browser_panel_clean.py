@@ -24,53 +24,7 @@ from treblo_app.session_cookies import (
     bind_profile_cookies,
     restore_profile_cookies,
 )
-from treblo_app.ui.theme import THEME_CORPORATE_TEAMS
-
-
-_CORPORATE_SITE_CSS = """
-:root {
-  color-scheme: dark !important;
-  --background: #111827 !important;
-  --foreground: #f7f8fa !important;
-  --card: #182235 !important;
-  --card-foreground: #f7f8fa !important;
-  --popover: #182235 !important;
-  --popover-foreground: #f7f8fa !important;
-  --primary: #4f64b5 !important;
-  --primary-foreground: #ffffff !important;
-  --secondary: #27344a !important;
-  --secondary-foreground: #f7f8fa !important;
-  --muted: #27344a !important;
-  --muted-foreground: #aeb8ca !important;
-  --accent: #263b63 !important;
-  --accent-foreground: #ffffff !important;
-  --border: #3b4a64 !important;
-  --input: #3b4a64 !important;
-  --ring: #6277c8 !important;
-}
-html, body { background: #111827 !important; color: #f7f8fa !important; }
-header, nav, aside, footer { border-color: #3b4a64 !important; }
-input, textarea, select {
-  background-color: #1d2738 !important;
-  color: #f7f8fa !important;
-  border-color: #3b4a64 !important;
-}
-button, [role="button"] { border-color: #465d82 !important; }
-a { color: #9db4f2 !important; }
-/* No modo corporativo, o logo colorido fica monocromático e discreto. */
-img[src*="TrebloLogo"] {
-  filter: brightness(0) invert(1) !important;
-  opacity: .58 !important;
-}
-/* O editor pinta o fundo promocional vermelho em um canvas, não em CSS. */
-canvas.absolute.inset-0.size-full { opacity: 0 !important; }
-.treblo-corporate-recolor,
-.treblo-corporate-recolor::before,
-.treblo-corporate-recolor::after {
-  background-color: #263b63 !important;
-  background-image: none !important;
-}
-"""
+from treblo_app.ui.theme import is_monochrome, site_css_for
 
 
 class _EmbeddedPage(QWebEnginePage):
@@ -139,7 +93,7 @@ class BrowserPanel(QWidget):
             "e clique Log in. Ao entrar, a sessão fica guardada neste PC."
         )
         tip.setWordWrap(True)
-        tip.setStyleSheet("color: #8b93a7; font-size: 12px;")
+        tip.setObjectName("MutedText")
         root.addWidget(tip)
 
         bar = QHBoxLayout()
@@ -177,7 +131,7 @@ class BrowserPanel(QWidget):
 
         bottom = QHBoxLayout()
         self.session_label = QLabel("Sessão: verificando…")
-        self.session_label.setStyleSheet("color: #b8c0d4;")
+        self.session_label.setObjectName("MutedText")
         bottom.addWidget(self.session_label, 1)
         save = QPushButton("Salvar sessão agora")
         save.setObjectName("PrimaryButton")
@@ -197,20 +151,22 @@ class BrowserPanel(QWidget):
         self._apply_site_theme()
 
     def _apply_site_theme(self) -> None:
-        css = _CORPORATE_SITE_CSS if self._theme_name == THEME_CORPORATE_TEAMS else ""
+        css = site_css_for(self._theme_name)
+        mono = is_monochrome(self._theme_name)
         script = f"""
         (() => {{
-          const id = 'treblo-corporate-theme';
+          const id = 'treblo-appearance-theme';
           let style = document.getElementById(id);
           const css = {json.dumps(css)};
+          const mono = {json.dumps(mono)};
+          if (window.__trebloMonoObserver) {{
+            window.__trebloMonoObserver.disconnect();
+            delete window.__trebloMonoObserver;
+          }}
+          document.querySelectorAll('.treblo-mono-recolor').forEach(
+            element => element.classList.remove('treblo-mono-recolor')
+          );
           if (!css) {{
-            if (window.__trebloCorporateObserver) {{
-              window.__trebloCorporateObserver.disconnect();
-              delete window.__trebloCorporateObserver;
-            }}
-            document.querySelectorAll('.treblo-corporate-recolor').forEach(
-              element => element.classList.remove('treblo-corporate-recolor')
-            );
             if (style) style.remove();
             return;
           }}
@@ -220,36 +176,34 @@ class BrowserPanel(QWidget):
             (document.head || document.documentElement).appendChild(style);
           }}
           style.textContent = css;
+          if (!mono) return;
           const recolor = root => {{
             const elements = root.querySelectorAll ? [root, ...root.querySelectorAll('*')] : [];
             for (const element of elements) {{
               if (!(element instanceof HTMLElement)) continue;
               const styles = getComputedStyle(element);
               const channels = (styles.backgroundColor.match(/[\\d.]+/g) || []).map(Number);
-              const redDominant = channels.length >= 3
-                && channels[0] > 80
-                && channels[0] > channels[1] * 1.25
-                && channels[0] > channels[2] * 1.15
+              const colorful = channels.length >= 3
+                && Math.max(channels[0], channels[1], channels[2])
+                  - Math.min(channels[0], channels[1], channels[2]) > 28
                 && (channels.length < 4 || channels[3] > 0.1);
               const hasGradient = styles.backgroundImage.includes('gradient(');
-              if (redDominant || hasGradient) {{
-                element.classList.add('treblo-corporate-recolor');
+              if (colorful || hasGradient) {{
+                element.classList.add('treblo-mono-recolor');
               }}
             }}
           }};
           recolor(document.body || document.documentElement);
-          if (!window.__trebloCorporateObserver) {{
-            window.__trebloCorporateObserver = new MutationObserver(records => {{
-              for (const record of records) {{
-                for (const node of record.addedNodes) {{
-                  if (node instanceof HTMLElement) recolor(node);
-                }}
+          window.__trebloMonoObserver = new MutationObserver(records => {{
+            for (const record of records) {{
+              for (const node of record.addedNodes) {{
+                if (node instanceof HTMLElement) recolor(node);
               }}
-            }});
-            window.__trebloCorporateObserver.observe(
-              document.documentElement, {{childList: true, subtree: true}}
-            );
-          }}
+            }}
+          }});
+          window.__trebloMonoObserver.observe(
+            document.documentElement, {{childList: true, subtree: true}}
+          );
         }})()
         """
         self.page.runJavaScript(script)

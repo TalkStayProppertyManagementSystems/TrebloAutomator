@@ -5,7 +5,8 @@ import random
 import re
 from typing import Any, Callable
 
-from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtCore import QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QComboBox,
@@ -22,6 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from treblo_app.ui.theme import is_discrete, is_monochrome
+
 
 SCORES = ("1", "3", "5", "7", "9", "9.3", "9.5", "9.7", "10")
 _SCORE_PREFIX = re.compile(r"^\+\s*(?:1|3|5|7|9(?:[.,][357])?|10)\s+", re.I)
@@ -29,6 +32,8 @@ _SCORE_PREFIX = re.compile(r"^\+\s*(?:1|3|5|7|9(?:[.,][357])?|10)\s+", re.I)
 
 class ProjectPlayer(QFrame):
     """Player compacto sincronizado com projetos e faixas do Treblo."""
+
+    show_browser_requested = Signal()
 
     def __init__(self, browser_panel: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -42,6 +47,7 @@ class ProjectPlayer(QFrame):
         self._heard_marked: set[str] = set()
         self._request_id = 0
         self._initial_refresh_done = False
+        self._expanded_mode = False
         self.preferred_project_id = ""
 
         self.audio_output = QAudioOutput(self)
@@ -59,10 +65,15 @@ class ProjectPlayer(QFrame):
         root.setSpacing(5)
 
         title_row = QHBoxLayout()
-        title = QLabel("Player do projeto")
-        title.setStyleSheet("font-weight: 700; color: #ffffff;")
-        title_row.addWidget(title)
+        self.player_title = QLabel("Player do projeto")
+        self.player_title.setObjectName("StatusStrong")
+        title_row.addWidget(self.player_title)
         title_row.addStretch()
+        self.show_browser_button = QPushButton("Mostrar navegador")
+        self.show_browser_button.setToolTip("Voltar a exibir o navegador embutido")
+        self.show_browser_button.clicked.connect(self.show_browser_requested.emit)
+        self.show_browser_button.hide()
+        title_row.addWidget(self.show_browser_button)
         self.refresh_button = QPushButton("↻")
         self.refresh_button.setToolTip("Atualizar projetos e músicas")
         self.refresh_button.setFixedSize(28, 28)
@@ -87,9 +98,7 @@ class ProjectPlayer(QFrame):
 
         self.now_playing = QLabel("Selecione um projeto")
         self.now_playing.setWordWrap(True)
-        self.now_playing.setStyleSheet(
-            "color: #b8c0d4; font-size: 11px; font-weight: 600;"
-        )
+        self.now_playing.setObjectName("MutedText")
         root.addWidget(self.now_playing)
 
         transport = QHBoxLayout()
@@ -98,12 +107,13 @@ class ProjectPlayer(QFrame):
         self.play_button = QPushButton("▶")
         self.next_button = QPushButton("⏭")
         self.favorite_button = QPushButton("♡")
-        for button in (
+        self._transport_buttons = (
             self.prev_button,
             self.play_button,
             self.next_button,
             self.favorite_button,
-        ):
+        )
+        for button in self._transport_buttons:
             button.setFixedSize(34, 30)
         self.prev_button.setToolTip("Música anterior")
         self.play_button.setToolTip("Tocar / pausar")
@@ -131,19 +141,20 @@ class ProjectPlayer(QFrame):
         self.progress_slider = QSlider(Qt.Orientation.Horizontal)
         self.progress_slider.setRange(0, 0)
         self.progress_slider.sliderMoved.connect(self.player.setPosition)
-        self.elapsed_label.setStyleSheet("font-size: 10px; color: #8b93a7;")
-        self.total_label.setStyleSheet("font-size: 10px; color: #8b93a7;")
+        self.elapsed_label.setObjectName("MutedText")
+        self.total_label.setObjectName("MutedText")
         progress.addWidget(self.elapsed_label)
         progress.addWidget(self.progress_slider, 1)
         progress.addWidget(self.total_label)
         root.addLayout(progress)
 
-        score_title = QLabel("Nota — renomeia e favorita")
-        score_title.setStyleSheet("font-size: 10px; color: #8b93a7;")
-        root.addWidget(score_title)
+        self.score_title = QLabel("Nota — renomeia e favorita")
+        self.score_title.setObjectName("MutedText")
+        root.addWidget(self.score_title)
         scores = QGridLayout()
         scores.setHorizontalSpacing(4)
         scores.setVerticalSpacing(4)
+        self._score_buttons: list[QPushButton] = []
         for index, score in enumerate(SCORES):
             button = QPushButton(score)
             button.setObjectName("ScoreButton")
@@ -153,19 +164,82 @@ class ProjectPlayer(QFrame):
                 lambda _checked=False, value=score: self.rate_selected(value)
             )
             scores.addWidget(button, index // 5, index % 5)
+            self._score_buttons.append(button)
         root.addLayout(scores)
+        self._theme_name = "normal"
 
         self._set_controls_enabled(False)
         self.browser_panel.view.loadFinished.connect(self._on_browser_loaded)
 
+    def apply_appearance(self, theme_name: str) -> None:
+        self._theme_name = theme_name
+        discrete = is_discrete(theme_name)
+        expanded = self._expanded_mode
+        self.layout().setContentsMargins(
+            *(10, 10, 10, 10) if expanded else ((6, 6, 6, 6) if discrete else (10, 9, 10, 9))
+        )
+        self.layout().setSpacing(6 if expanded else (3 if discrete else 5))
+        control = 32 if expanded else (24 if discrete else 34)
+        transport_h = 28 if expanded else (22 if discrete else 30)
+        self.refresh_button.setFixedSize(
+            28 if expanded else (22 if discrete else 28),
+            28 if expanded else (22 if discrete else 28),
+        )
+        self.refresh_button.setText("R" if discrete and not expanded else "↻")
+        for button in self._transport_buttons:
+            button.setFixedSize(control, transport_h)
+        self.prev_button.setText("<" if discrete else "⏮")
+        self.next_button.setText(">" if discrete else "⏭")
+        favorite = self.favorite_button.text() in {"♥", "+"}
+        self.favorite_button.setText(self._fav_glyph(favorite))
+        playing = self.play_button.text() in {"⏸", "||"}
+        self.play_button.setText(self._play_glyph(playing))
+        score_w, score_h = (
+            (34, 28) if expanded else ((26, 20) if discrete else (34, 28))
+        )
+        for button in self._score_buttons:
+            button.setFixedSize(score_w, score_h)
+        self.score_title.setText(
+            "Nota — renomeia e favorita"
+            if expanded or not discrete
+            else "Nota"
+        )
+        self.player_title.setText(
+            "Player do projeto" if expanded or not discrete else "Player"
+        )
+        self.show_browser_button.setText(
+            "Navegador" if discrete and not expanded else "Mostrar navegador"
+        )
+        self._apply_expanded_metrics()
+
+    def set_expanded_mode(self, expanded: bool) -> None:
+        """Modo tela cheia do player (navegador oculto)."""
+        expanded = bool(expanded)
+        if self._expanded_mode == expanded:
+            self._apply_expanded_metrics()
+            return
+        self._expanded_mode = expanded
+        self.show_browser_button.setVisible(expanded)
+        self.apply_appearance(self._theme_name)
+
+    def _apply_expanded_metrics(self) -> None:
+        if self._expanded_mode:
+            self.track_list.setMinimumHeight(220)
+            self.setMinimumWidth(0)
+        else:
+            self.track_list.setMinimumHeight(72)
+
     def _on_browser_loaded(self, ok: bool) -> None:
-        if (
-            ok
-            and not self._initial_refresh_done
-            and "treblo.com" in self.browser_panel.view.url().host().lower()
-        ):
+        if not ok:
+            return
+        host = self.browser_panel.view.url().host().lower()
+        if "treblo.com" not in host:
+            return
+        if not self._initial_refresh_done:
             self._initial_refresh_done = True
             QTimer.singleShot(2500, self.refresh_projects)
+        # Reaplica o marcador após navegação / refresh da página.
+        QTimer.singleShot(400, self._refresh_playing_markers)
 
     def refresh_projects(self) -> None:
         self.refresh_button.setEnabled(False)
@@ -282,14 +356,159 @@ class ProjectPlayer(QFrame):
         else:
             self.now_playing.setText("Este projeto ainda não tem músicas")
 
-    @staticmethod
-    def _display_title(track: dict[str, Any]) -> str:
-        return ("♥ " if track.get("favorite") else "") + str(track.get("title") or "")
+    def _fav_glyph(self, favorite: bool) -> str:
+        if is_discrete(self._theme_name):
+            return "+" if favorite else "*"
+        return "♥" if favorite else "♡"
+
+    def _play_glyph(self, playing: bool) -> str:
+        if is_discrete(self._theme_name):
+            return "||" if playing else ">"
+        return "⏸" if playing else "▶"
+
+    def _display_title(self, track: dict[str, Any]) -> str:
+        mark = "+ " if is_discrete(self._theme_name) else "♥ "
+        return (mark if track.get("favorite") else "") + str(track.get("title") or "")
+
+    def _playing_marker(self, playing: bool) -> str:
+        if is_discrete(self._theme_name):
+            return "> " if playing else "|| "
+        return "▶ " if playing else "⏸ "
+
+    def _refresh_playing_markers(self) -> None:
+        """Marca visualmente a faixa atual na lista e no site embutido."""
+        state = self.player.playbackState()
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        paused = state == QMediaPlayer.PlaybackState.PausedState
+        active = playing or paused
+        discrete = is_discrete(self._theme_name)
+        mono = is_monochrome(self._theme_name)
+        if mono:
+            bg, fg = QColor("#2e2e2e"), QColor("#ffffff")
+        elif discrete:
+            bg, fg = QColor("#1e3a2f"), QColor("#c8f5d8")
+        else:
+            bg, fg = QColor("#1e3a2f"), QColor("#7dffa8")
+
+        for index in range(self.track_list.count()):
+            item = self.track_list.item(index)
+            if item is None or index >= len(self.tracks):
+                continue
+            base = self._display_title(self.tracks[index])
+            if index == self.current_index and active:
+                item.setText(self._playing_marker(playing) + base)
+                item.setBackground(QBrush(bg))
+                item.setForeground(QBrush(fg))
+            else:
+                item.setText(base)
+                item.setData(Qt.ItemDataRole.BackgroundRole, None)
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
+
+        if 0 <= self.current_index < len(self.tracks) and active:
+            title = str(self.tracks[self.current_index].get("title") or "")
+            status = "Tocando" if playing else "Pausado"
+            prefix = "" if discrete else "♪ "
+            self.now_playing.setText(f"{prefix}{status} · {title}")
+
+        self._sync_site_playing_marker(playing=playing, paused=paused)
+
+    def _sync_site_playing_marker(self, *, playing: bool, paused: bool) -> None:
+        active = playing or paused
+        track = (
+            self.tracks[self.current_index]
+            if active and 0 <= self.current_index < len(self.tracks)
+            else None
+        )
+        title = str(track.get("title") or "") if track else ""
+        track_id = str(track.get("id") or "") if track else ""
+        marker = self._playing_marker(playing).strip() if active else ""
+        script = f"""
+        (() => {{
+          const STYLE_ID = 'treblo-now-playing-style';
+          let style = document.getElementById(STYLE_ID);
+          if (!style) {{
+            style = document.createElement('style');
+            style.id = STYLE_ID;
+            (document.head || document.documentElement).appendChild(style);
+          }}
+          style.textContent = `
+            [data-treblo-now-playing="1"] {{
+              background: rgba(255,255,255,0.07) !important;
+              outline: 1px solid rgba(200,200,200,0.35) !important;
+              border-radius: 6px !important;
+            }}
+            [data-treblo-now-playing="1"] [data-treblo-now-playing-badge] {{
+              display: inline-flex !important;
+              align-items: center !important;
+              margin-right: 6px !important;
+              font-size: 11px !important;
+              font-weight: 500 !important;
+              opacity: 0.9 !important;
+              color: #d0d0d0 !important;
+            }}
+          `;
+          document.querySelectorAll('[data-treblo-now-playing]').forEach(el => {{
+            el.removeAttribute('data-treblo-now-playing');
+            el.querySelectorAll('[data-treblo-now-playing-badge]').forEach(b => b.remove());
+          }});
+          const title = {json.dumps(title)};
+          const trackId = {json.dumps(track_id)};
+          const marker = {json.dumps(marker)};
+          if (!title && !trackId) return;
+
+          const normalize = value => String(value || '')
+            .replace(/\\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+          const wanted = normalize(title);
+          const nodes = Array.from(
+            document.querySelectorAll('button, a, li, div, span, p, h1, h2, h3, h4')
+          );
+          let best = null;
+          let bestScore = 0;
+          for (const el of nodes) {{
+            if (!(el instanceof HTMLElement)) continue;
+            if (trackId && (
+              el.getAttribute('data-track-id') === trackId
+              || el.id === trackId
+              || (el.getAttribute('href') || '').includes(trackId)
+            )) {{
+              best = el;
+              bestScore = 1000;
+              break;
+            }}
+            const text = normalize(el.textContent);
+            if (!wanted || !text) continue;
+            if (text === wanted || text.startsWith(wanted + ' ') || text.includes(wanted)) {{
+              const score = wanted.length / Math.max(text.length, 1);
+              if (score > bestScore && text.length < wanted.length + 80) {{
+                best = el;
+                bestScore = score;
+              }}
+            }}
+          }}
+          if (!best) return;
+          const row = best.closest(
+            '[class*="track"], [class*="Track"], [role="listitem"], li, article, section'
+          ) || best.parentElement || best;
+          row.setAttribute('data-treblo-now-playing', '1');
+          if (marker) {{
+            const badge = document.createElement('span');
+            badge.setAttribute('data-treblo-now-playing-badge', '1');
+            badge.textContent = marker;
+            row.prepend(badge);
+          }}
+          try {{
+            row.scrollIntoView({{ block: 'nearest', behavior: 'smooth' }});
+          }} catch (_) {{}}
+        }})()
+        """
+        self.browser_panel.page.runJavaScript(script)
 
     def _on_track_selected(self, row: int) -> None:
         if 0 <= row < len(self.tracks):
             track = self.tracks[row]
-            self.favorite_button.setText("♥" if track.get("favorite") else "♡")
+            self.favorite_button.setText(self._fav_glyph(bool(track.get("favorite"))))
             if row != self.current_index:
                 self.now_playing.setText(str(track.get("title") or ""))
 
@@ -307,8 +526,8 @@ class ProjectPlayer(QFrame):
         track = self.tracks[index]
         self.player.setSource(QUrl(str(track["source"])))
         self.player.play()
-        self.now_playing.setText(f"♪ {track['title']}")
-        self.favorite_button.setText("♥" if track.get("favorite") else "♡")
+        self.favorite_button.setText(self._fav_glyph(bool(track.get("favorite"))))
+        self._refresh_playing_markers()
 
     def toggle_play(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -342,9 +561,9 @@ class ProjectPlayer(QFrame):
             self.play_next()
 
     def _on_playback_state(self, state: QMediaPlayer.PlaybackState) -> None:
-        self.play_button.setText(
-            "⏸" if state == QMediaPlayer.PlaybackState.PlayingState else "▶"
-        )
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.play_button.setText(self._play_glyph(playing))
+        self._refresh_playing_markers()
 
     def _on_duration(self, duration: int) -> None:
         self.progress_slider.setRange(0, max(0, duration))
@@ -417,8 +636,7 @@ class ProjectPlayer(QFrame):
             if isinstance(result, dict) and result.get("ok"):
                 track["title"] = new_title
                 self._refresh_track_item(track)
-                if self.current_index >= 0 and self.tracks[self.current_index] is track:
-                    self.now_playing.setText(f"♪ {new_title}")
+                self._refresh_playing_markers()
             else:
                 self.now_playing.setText("Falha ao renomear no Treblo")
 
@@ -441,7 +659,7 @@ class ProjectPlayer(QFrame):
                 track["favorite"] = desired
                 self._refresh_track_item(track)
                 if self._selected_track() is track:
-                    self.favorite_button.setText("♥" if desired else "♡")
+                    self.favorite_button.setText(self._fav_glyph(desired))
             else:
                 self.now_playing.setText("Falha ao atualizar favorito no Treblo")
 
@@ -455,6 +673,8 @@ class ProjectPlayer(QFrame):
         item = self.track_list.item(index)
         if item:
             item.setText(self._display_title(track))
+            if index == self.current_index:
+                self._refresh_playing_markers()
 
     def _run_async(
         self, expression: str, callback: Callable[[Any], None], timeout_ticks: int = 60

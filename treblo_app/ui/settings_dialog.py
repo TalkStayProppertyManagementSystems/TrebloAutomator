@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from treblo_app.config import AppConfig
-from treblo_app.ui.theme import THEME_OPTIONS
+from treblo_app.ui.theme import THEME_OPTIONS, is_discrete
 
 
 class PasswordLineEdit(QWidget):
@@ -35,24 +35,34 @@ class PasswordLineEdit(QWidget):
         self.edit.setPlaceholderText("Senha da conta Treblo")
 
         self.toggle = QToolButton()
-        self.toggle.setText("👁")
         self.toggle.setCheckable(True)
         self.toggle.setToolTip("Mostrar senha")
         self.toggle.setFixedWidth(36)
         self.toggle.toggled.connect(self._on_toggle)
+        self._discrete = False
+        self._sync_toggle_label()
 
         row.addWidget(self.edit, 1)
         row.addWidget(self.toggle)
 
-    def _on_toggle(self, checked: bool) -> None:
-        if checked:
-            self.edit.setEchoMode(QLineEdit.EchoMode.Normal)
-            self.toggle.setText("🙈")
-            self.toggle.setToolTip("Ocultar senha")
+    def apply_appearance(self, theme_name: str) -> None:
+        self._discrete = is_discrete(theme_name)
+        self.toggle.setFixedWidth(28 if self._discrete else 36)
+        self._sync_toggle_label()
+
+    def _sync_toggle_label(self) -> None:
+        checked = self.toggle.isChecked()
+        if self._discrete:
+            self.toggle.setText("oc." if checked else "ver")
         else:
-            self.edit.setEchoMode(QLineEdit.EchoMode.Password)
-            self.toggle.setText("👁")
-            self.toggle.setToolTip("Mostrar senha")
+            self.toggle.setText("🙈" if checked else "👁")
+        self.toggle.setToolTip("Ocultar senha" if checked else "Mostrar senha")
+
+    def _on_toggle(self, checked: bool) -> None:
+        self.edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        )
+        self._sync_toggle_label()
 
     def text(self) -> str:
         return self.edit.text()
@@ -80,9 +90,11 @@ class SettingsDialog(QDialog):
         selected_theme = self.theme_combo.findData(config.theme)
         self.theme_combo.setCurrentIndex(max(0, selected_theme))
         self.theme_combo.setToolTip(
-            "O tema Corporativo também adapta as cores do site no navegador embutido."
+            "Normal: marca completa. Discreto: tipografia e controles contidos. "
+            "Escuro: só preto, branco e cinza. Escuro discreto: combina os dois."
         )
-        appearance_form.addRow("Tema do app e site:", self.theme_combo)
+        self.theme_combo.currentIndexChanged.connect(self._preview_density)
+        appearance_form.addRow("Aparência:", self.theme_combo)
         layout.addLayout(appearance_form)
 
         account = QLabel("Conta Treblo")
@@ -96,6 +108,7 @@ class SettingsDialog(QDialog):
 
         self.password_input = PasswordLineEdit()
         self.password_input.setText(config.login_password)
+        self.password_input.apply_appearance(config.theme)
         account_form.addRow("Senha:", self.password_input)
         layout.addLayout(account_form)
 
@@ -161,6 +174,10 @@ class SettingsDialog(QDialog):
         btns.addWidget(cancel)
         btns.addWidget(save)
         layout.addLayout(btns)
+
+    def _preview_density(self) -> None:
+        theme = str(self.theme_combo.currentData() or "")
+        self.password_input.apply_appearance(theme)
 
     def _choose_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(

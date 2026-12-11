@@ -16,12 +16,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from treblo_app.ui.theme import is_discrete
+
 
 STATUS_LABEL = {
     "queued": "⚪ Na fila",
     "running": "🟡 Rodando",
     "success": "🟢 OK",
     "error": "🔴 Erro",
+}
+
+STATUS_LABEL_DISCRETE = {
+    "queued": "Na fila",
+    "running": "Rodando",
+    "success": "OK",
+    "error": "Erro",
 }
 
 
@@ -48,10 +57,11 @@ class HistoryPanel(QWidget):
         title_col.addWidget(sub)
         header_row.addLayout(title_col)
         header_row.addStretch()
-        btn_refresh = QPushButton("↻ Atualizar")
-        btn_refresh.clicked.connect(self.refresh_requested.emit)
-        header_row.addWidget(btn_refresh)
+        self.btn_refresh = QPushButton("↻ Atualizar")
+        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
+        header_row.addWidget(self.btn_refresh)
         layout.addLayout(header_row)
+        self._theme_name = "normal"
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.list = QListWidget()
@@ -62,12 +72,12 @@ class HistoryPanel(QWidget):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(12, 0, 0, 0)
         self.detail_title = QLabel("Selecione uma tarefa")
-        self.detail_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #fff;")
+        self.detail_title.setObjectName("SectionTitle")
         self.detail_title.setWordWrap(True)
         right_layout.addWidget(self.detail_title)
 
         self.detail_meta = QLabel("")
-        self.detail_meta.setStyleSheet("color: #8b93a7; font-size: 12px;")
+        self.detail_meta.setObjectName("MutedText")
         self.detail_meta.setWordWrap(True)
         right_layout.addWidget(self.detail_meta)
 
@@ -90,11 +100,33 @@ class HistoryPanel(QWidget):
         layout.addWidget(splitter, 1)
         self._set_actions(False)
 
+    def _status_label(self, status: str) -> str:
+        table = STATUS_LABEL_DISCRETE if is_discrete(self._theme_name) else STATUS_LABEL
+        return table.get(status, status)
+
+    def apply_appearance(self, theme_name: str) -> None:
+        self._theme_name = theme_name
+        discrete = is_discrete(theme_name)
+        self.layout().setContentsMargins(
+            *(10, 10, 10, 10) if discrete else (24, 20, 24, 16)
+        )
+        self.layout().setSpacing(8 if discrete else 12)
+        self.btn_refresh.setText("Atualizar" if discrete else "↻ Atualizar")
+        self.btn_rerun.setText("Rodar de novo" if discrete else "▶ Rodar de novo")
+        self.btn_delete.setText("Excluir" if discrete else "🗑 Excluir")
+        # Reaplica os rótulos da lista já carregada.
+        current = self.list.currentRow()
+        jobs = list(self._jobs.values())
+        if jobs:
+            self.set_jobs(jobs)
+            if 0 <= current < self.list.count():
+                self.list.setCurrentRow(current)
+
     def set_jobs(self, jobs: list[dict[str, Any]]) -> None:
         self._jobs = {j["id"]: j for j in jobs}
         self.list.clear()
         for j in jobs:
-            badge = STATUS_LABEL.get(j["status"], j["status"])
+            badge = self._status_label(j["status"])
             tags = ", ".join(j.get("tags") or [])
             item = QListWidgetItem(
                 f"#{j['id']}  {j['title']}\n{badge}  •  {tags[:80]}"
@@ -118,7 +150,7 @@ class HistoryPanel(QWidget):
             return
         self._set_actions(True)
         self.detail_title.setText(f"#{job['id']} — {job['title']}")
-        badge = STATUS_LABEL.get(job["status"], job["status"])
+        badge = self._status_label(job["status"])
         self.detail_meta.setText(
             f"{badge}\nCriado: {job['created_at']}\nTags: {', '.join(job.get('tags') or [])}"
         )

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from treblo_app.automator import FARM_STYLE_TAGS
 from treblo_app.ui.create_panel import parse_tags
+from treblo_app.ui.theme import is_discrete
 
 
 class FarmPanel(QWidget):
@@ -141,6 +142,7 @@ class FarmPanel(QWidget):
         buttons.addWidget(self.btn_start)
         buttons.addWidget(self.btn_stop)
         layout.addLayout(buttons)
+        self._theme_name = "normal"
 
         self.status_line = QLabel("Parado")
         self.status_line.setObjectName("MutedText")
@@ -214,6 +216,19 @@ class FarmPanel(QWidget):
 
     def clear_log(self) -> None:
         self.log_view.clear()
+
+    def apply_appearance(self, theme_name: str) -> None:
+        self._theme_name = theme_name
+        discrete = is_discrete(theme_name)
+        self.layout().setContentsMargins(
+            *(10, 10, 10, 10) if discrete else (22, 16, 22, 20)
+        )
+        self.layout().setSpacing(6 if discrete else 10)
+        height = 28 if discrete else 44
+        self.btn_start.setMinimumHeight(height)
+        self.btn_stop.setMinimumHeight(height)
+        self.btn_start.setText("Start" if discrete else "▶ Start")
+        self.btn_stop.setText("Parar" if discrete else "⏹ Parar")
 
     def set_running(self, running: bool) -> None:
         self.btn_start.setEnabled(not running)

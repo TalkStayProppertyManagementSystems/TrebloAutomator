@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from treblo_app.ui.theme import is_discrete
+
 
 def parse_tags(raw: str) -> list[str]:
     parts: list[str] = []
@@ -78,7 +80,7 @@ class CreateAutomationPanel(QWidget):
             "Dica: tags oficiais em treblo.com/styles. Use rótulos como [Verse], [Chorus], [Bridge] nas lyrics."
         )
         tip.setWordWrap(True)
-        tip.setStyleSheet("color: #8b93a7; font-size: 12px;")
+        tip.setObjectName("MutedText")
         layout.addWidget(tip)
 
         btn_row = QHBoxLayout()
@@ -88,6 +90,8 @@ class CreateAutomationPanel(QWidget):
         self.btn_run.clicked.connect(self._on_run)
         btn_row.addWidget(self.btn_run)
         layout.addLayout(btn_row)
+        self._running = False
+        self._theme_name = "normal"
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -102,11 +106,29 @@ class CreateAutomationPanel(QWidget):
     def clear_log(self) -> None:
         self.log_view.clear()
 
-    def set_running(self, running: bool) -> None:
-        self.btn_run.setEnabled(not running)
-        self.btn_run.setText(
-            "⏳ Rodando no Treblo..." if running else "▶ Criar no Treblo (tags + lyrics)"
+    def apply_appearance(self, theme_name: str) -> None:
+        self._theme_name = theme_name
+        discrete = is_discrete(theme_name)
+        self.layout().setContentsMargins(
+            *(10, 10, 10, 10) if discrete else (24, 20, 24, 24)
         )
+        self.layout().setSpacing(8 if discrete else 14)
+        self.btn_run.setMinimumHeight(28 if discrete else 46)
+        self._refresh_run_label()
+
+    def set_running(self, running: bool) -> None:
+        self._running = running
+        self.btn_run.setEnabled(not running)
+        self._refresh_run_label()
+
+    def _refresh_run_label(self) -> None:
+        discrete = is_discrete(self._theme_name)
+        if self._running:
+            self.btn_run.setText("Rodando..." if discrete else "⏳ Rodando no Treblo...")
+        else:
+            self.btn_run.setText(
+                "Criar" if discrete else "▶ Criar no Treblo (tags + lyrics)"
+            )
 
     def _on_run(self) -> None:
         tags = parse_tags(self.tags_input.toPlainText())

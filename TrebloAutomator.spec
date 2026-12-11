@@ -7,12 +7,17 @@ block_cipher = None
 
 pyside_datas, pyside_binaries, pyside_hidden = collect_all("PySide6")
 pw_datas, pw_binaries, pw_hidden = collect_all("playwright")
+brand_datas = [
+    ("treblo_app/assets/treblo-mark.svg", "treblo_app/assets"),
+    ("treblo_app/assets/treblo-mark.png", "treblo_app/assets"),
+    ("treblo_app/assets/treblo-mark.ico", "treblo_app/assets"),
+]
 
 a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=pyside_binaries + pw_binaries,
-    datas=pyside_datas + pw_datas + collect_data_files("treblo_app"),
+    datas=pyside_datas + pw_datas + collect_data_files("treblo_app") + brand_datas,
     hiddenimports=list(set(pyside_hidden + pw_hidden + [
         "playwright",
         "playwright.sync_api",

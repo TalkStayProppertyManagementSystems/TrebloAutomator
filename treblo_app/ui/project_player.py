@@ -26,8 +26,12 @@ from PySide6.QtWidgets import (
 from treblo_app.ui.theme import is_discrete, is_monochrome
 
 
-SCORES = ("1", "3", "5", "7", "9", "9.3", "9.5", "9.7", "10")
-_SCORE_PREFIX = re.compile(r"^\+\s*(?:1|3|5|7|9(?:[.,][357])?|10)\s+", re.I)
+SCORES = ("0", "1", "3", "5", "7", "9", "9.3", "9.5", "9.7", "10")
+_SCORE_PREFIX = re.compile(
+    r"^\++\s*(?:0|1|3|5|7|9(?:[.,][357])?|10)\s+",
+    re.I,
+)
+_STRAY_PLUS_PREFIX = re.compile(r"^\++\s*")
 
 
 class ProjectPlayer(QFrame):
@@ -37,7 +41,7 @@ class ProjectPlayer(QFrame):
 
     def __init__(self, browser_panel: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("PlayerCard")
+        self.setObjectName("PlayerInline")
         self.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding
         )
@@ -118,7 +122,7 @@ class ProjectPlayer(QFrame):
         self.prev_button.setToolTip("Música anterior")
         self.play_button.setToolTip("Tocar / pausar")
         self.next_button.setToolTip("Próxima música")
-        self.favorite_button.setToolTip("Favoritar no Treblo")
+        self.favorite_button.setToolTip("Like / favoritar no Treblo (coração)")
         self.prev_button.clicked.connect(self.play_previous)
         self.play_button.clicked.connect(self.toggle_play)
         self.next_button.clicked.connect(self.play_next)
@@ -190,7 +194,7 @@ class ProjectPlayer(QFrame):
             button.setFixedSize(control, transport_h)
         self.prev_button.setText("<" if discrete else "⏮")
         self.next_button.setText(">" if discrete else "⏭")
-        favorite = self.favorite_button.text() in {"♥", "+"}
+        favorite = self.favorite_button.text() in {"♥", "❤"}
         self.favorite_button.setText(self._fav_glyph(favorite))
         playing = self.play_button.text() in {"⏸", "||"}
         self.play_button.setText(self._play_glyph(playing))
@@ -199,10 +203,26 @@ class ProjectPlayer(QFrame):
         )
         for button in self._score_buttons:
             button.setFixedSize(score_w, score_h)
+            try:
+                score_value = float(button.text().replace(",", "."))
+            except ValueError:
+                score_value = 0.0
+            if score_value <= 0:
+                button.setToolTip(
+                    "Nota 0: remove o prefixo +nota e desfavorita"
+                )
+            elif score_value > 5:
+                button.setToolTip(
+                    f"Nota {button.text()}: prefixa +{button.text()}, favorita e atualiza o site"
+                )
+            else:
+                button.setToolTip(
+                    f"Nota {button.text()}: prefixa +{button.text()} (favorito só acima de 5)"
+                )
         self.score_title.setText(
-            "Nota — renomeia e favorita"
-            if expanded or not discrete
-            else "Nota"
+            "Nota (0 limpa · >5 like)"
+            if discrete and not expanded
+            else "Nota — 0 remove +nota · acima de 5 favorita"
         )
         self.player_title.setText(
             "Player do projeto" if expanded or not discrete else "Player"
@@ -219,6 +239,9 @@ class ProjectPlayer(QFrame):
             self._apply_expanded_metrics()
             return
         self._expanded_mode = expanded
+        self.setObjectName("PlayerCard" if expanded else "PlayerInline")
+        self.style().unpolish(self)
+        self.style().polish(self)
         self.show_browser_button.setVisible(expanded)
         self.apply_appearance(self._theme_name)
 
@@ -357,8 +380,7 @@ class ProjectPlayer(QFrame):
             self.now_playing.setText("Este projeto ainda não tem músicas")
 
     def _fav_glyph(self, favorite: bool) -> str:
-        if is_discrete(self._theme_name):
-            return "+" if favorite else "*"
+        # Sempre coração — o "+" conflita com o prefixo de nota (+5, +9.3…).
         return "♥" if favorite else "♡"
 
     def _play_glyph(self, playing: bool) -> str:
@@ -367,8 +389,39 @@ class ProjectPlayer(QFrame):
         return "⏸" if playing else "▶"
 
     def _display_title(self, track: dict[str, Any]) -> str:
-        mark = "+ " if is_discrete(self._theme_name) else "♥ "
-        return (mark if track.get("favorite") else "") + str(track.get("title") or "")
+        title = str(track.get("title") or "")
+        if track.get("favorite"):
+            return f"♥ {title}"
+        return title
+
+    @staticmethod
+    def _strip_score_prefix(title: str) -> str:
+        """Remove prefixos +nota (e + soltos) sem deixar ++ no nome."""
+        base = title.strip()
+        for _ in range(6):
+            cleaned = _SCORE_PREFIX.sub("", base).strip()
+            cleaned = _STRAY_PLUS_PREFIX.sub("", cleaned).strip()
+            if cleaned == base:
+                break
+            base = cleaned
+        return base
+
+    @classmethod
+    def _title_with_score(cls, title: str, score: str) -> str:
+        heard = bool(re.search(r"\s*\(heard\)\s*$", title, re.I))
+        base = re.sub(r"\s*\(heard\)\s*$", "", title, flags=re.I).strip()
+        base = cls._strip_score_prefix(base)
+        # Nota 0: só limpa o prefixo, sem adicionar +0.
+        if cls._score_value(score) <= 0:
+            return base + (" (heard)" if heard else "")
+        return f"+{score} {base}" + (" (heard)" if heard else "")
+
+    @staticmethod
+    def _score_value(score: str) -> float:
+        try:
+            return float(str(score).replace(",", "."))
+        except ValueError:
+            return 0.0
 
     def _playing_marker(self, playing: bool) -> str:
         if is_discrete(self._theme_name):
@@ -603,13 +656,15 @@ class ProjectPlayer(QFrame):
         track = self._selected_track()
         if not track:
             return
-        title = str(track.get("title") or "")
-        heard = bool(re.search(r"\s*\(heard\)\s*$", title, re.I))
-        base = re.sub(r"\s*\(heard\)\s*$", "", title, flags=re.I).strip()
-        base = _SCORE_PREFIX.sub("", base).strip()
-        new_title = f"+{score} {base}" + (" (heard)" if heard else "")
-        self._rename_track(track, new_title)
-        if not track.get("favorite"):
+        old_title = str(track.get("title") or "")
+        new_title = self._title_with_score(old_title, score)
+        self._rename_track(track, new_title, old_title=old_title)
+        score_value = self._score_value(score)
+        # 0: limpa +nota e desfavorita. Acima de 5: favorita automaticamente.
+        if score_value <= 0:
+            if track.get("favorite"):
+                self._set_favorite(track, False)
+        elif score_value > 5 and not track.get("favorite"):
             self._set_favorite(track, True)
 
     def _selected_track(self) -> dict[str, Any] | None:
@@ -618,8 +673,15 @@ class ProjectPlayer(QFrame):
             row = self.current_index
         return self.tracks[row] if 0 <= row < len(self.tracks) else None
 
-    def _rename_track(self, track: dict[str, Any], new_title: str) -> None:
+    def _rename_track(
+        self,
+        track: dict[str, Any],
+        new_title: str,
+        *,
+        old_title: str | None = None,
+    ) -> None:
         track_id = str(track["id"])
+        previous = old_title if old_title is not None else str(track.get("title") or "")
         payload = json.dumps({"title": new_title}, ensure_ascii=False)
         script = f"""
         fetch('/api/v1/tracks/{track_id}/title', {{
@@ -637,6 +699,7 @@ class ProjectPlayer(QFrame):
                 track["title"] = new_title
                 self._refresh_track_item(track)
                 self._refresh_playing_markers()
+                self._sync_site_track_meta(track, old_title=previous)
             else:
                 self.now_playing.setText("Falha ao renomear no Treblo")
 
@@ -645,6 +708,7 @@ class ProjectPlayer(QFrame):
     def _set_favorite(self, track: dict[str, Any], desired: bool) -> None:
         track_id = str(track["id"])
         method = "PUT" if desired else "DELETE"
+        old_title = str(track.get("title") or "")
         script = f"""
         fetch('/api/v1/tracks/{track_id}/favorite', {{
           method: '{method}'
@@ -660,10 +724,118 @@ class ProjectPlayer(QFrame):
                 self._refresh_track_item(track)
                 if self._selected_track() is track:
                     self.favorite_button.setText(self._fav_glyph(desired))
+                self._sync_site_track_meta(track, old_title=old_title)
             else:
                 self.now_playing.setText("Falha ao atualizar favorito no Treblo")
 
         self._run_async(script, applied)
+
+    def _sync_site_track_meta(
+        self,
+        track: dict[str, Any],
+        *,
+        old_title: str | None = None,
+    ) -> None:
+        """Reflete título e like no browser embutido após a API responder."""
+        new_title = str(track.get("title") or "")
+        previous = old_title or new_title
+        track_id = str(track.get("id") or "")
+        favorite = bool(track.get("favorite"))
+        script = f"""
+        (() => {{
+          const trackId = {json.dumps(track_id)};
+          const oldTitle = {json.dumps(previous)};
+          const newTitle = {json.dumps(new_title)};
+          const favorite = {json.dumps(favorite)};
+          const normalize = value => String(value || '')
+            .replace(/\\s+/g, ' ')
+            .trim();
+          const oldNorm = normalize(oldTitle).toLowerCase();
+          const newNorm = normalize(newTitle).toLowerCase();
+
+          const candidates = Array.from(
+            document.querySelectorAll('button, a, li, div, span, p, h1, h2, h3, h4')
+          );
+          const rows = new Set();
+          for (const el of candidates) {{
+            if (!(el instanceof HTMLElement)) continue;
+            const text = normalize(el.textContent);
+            const textLow = text.toLowerCase();
+            const byId = trackId && (
+              el.getAttribute('data-track-id') === trackId
+              || el.id === trackId
+              || (el.getAttribute('href') || '').includes(trackId)
+            );
+            const byTitle = oldNorm && (
+              textLow === oldNorm
+              || textLow.startsWith(oldNorm + ' ')
+              || textLow.includes(oldNorm)
+            );
+            if (!byId && !byTitle) continue;
+            if (byTitle && text.length > oldNorm.length + 100) continue;
+            const row = el.closest(
+              '[class*="track"], [class*="Track"], [role="listitem"], li, article'
+            ) || el;
+            rows.add(row);
+
+            // Atualiza nós de texto que ainda mostram o título antigo.
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            const nodes = [];
+            while (walker.nextNode()) nodes.push(walker.currentNode);
+            for (const node of nodes) {{
+              const value = normalize(node.nodeValue);
+              if (!value) continue;
+              if (value === normalize(oldTitle) || value.toLowerCase() === oldNorm) {{
+                node.nodeValue = newTitle;
+              }} else if (oldTitle && value.includes(oldTitle)) {{
+                node.nodeValue = String(node.nodeValue).replace(oldTitle, newTitle);
+              }}
+            }}
+            if (el.childElementCount === 0) {{
+              const direct = normalize(el.textContent);
+              if (direct === normalize(oldTitle) || direct.toLowerCase() === oldNorm) {{
+                el.textContent = newTitle;
+              }}
+            }}
+          }}
+
+          for (const row of rows) {{
+            if (!(row instanceof HTMLElement)) continue;
+            row.setAttribute('data-treblo-favorite', favorite ? '1' : '0');
+            const buttons = row.querySelectorAll('button, [role="button"], a');
+            for (const button of buttons) {{
+              if (!(button instanceof HTMLElement)) continue;
+              const label = (
+                button.getAttribute('aria-label')
+                || button.getAttribute('title')
+                || button.textContent
+                || ''
+              ).toLowerCase();
+              const looksLikeHeart = /favou?rite|like|heart|amor|favorit/.test(label)
+                || !!button.querySelector('svg');
+              if (!looksLikeHeart) continue;
+              const svg = button.querySelector('svg');
+              if (svg) {{
+                svg.style.fill = favorite ? 'currentColor' : 'none';
+                svg.setAttribute('fill', favorite ? 'currentColor' : 'none');
+                svg.style.opacity = favorite ? '1' : '0.7';
+              }}
+              button.setAttribute('aria-pressed', favorite ? 'true' : 'false');
+              button.dataset.trebloFavorite = favorite ? '1' : '0';
+            }}
+          }}
+
+          // Tenta invalidar caches leves do app web para refletir a API.
+          try {{
+            window.dispatchEvent(new Event('focus'));
+            if (window.next && window.next.router && typeof window.next.router.replace === 'function') {{
+              const url = location.pathname + location.search + location.hash;
+              window.next.router.replace(url);
+            }}
+          }} catch (_) {{}}
+        }})()
+        """
+        self.browser_panel.page.runJavaScript(script)
 
     def _refresh_track_item(self, track: dict[str, Any]) -> None:
         try:

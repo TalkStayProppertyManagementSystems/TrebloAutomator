@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, QTimer, Qt, Signal
+from PySide6.QtGui import QDrag, QImage, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QApplication,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -25,7 +26,7 @@ from treblo_app.config import AppConfig
 from treblo_app.database import JobDB
 from treblo_app.ui.browser_panel_clean import BrowserPanel
 from treblo_app.ui.create_panel import CreateAutomationPanel
-from treblo_app.ui.farm_panel_v2 import FarmPanel
+from treblo_app.ui.farm_panel_v2 import FarmPanel, SidebarFarmParams
 from treblo_app.ui.history_panel import HistoryPanel
 from treblo_app.ui.project_player import ProjectPlayer
 from treblo_app.ui.settings_dialog import PasswordLineEdit, SettingsDialog
@@ -37,36 +38,81 @@ from treblo_app.ui.theme import (
     stylesheet_for,
 )
 
+SECTION_MIME = "application/x-treblo-sidebar-section"
+DEFAULT_SECTION_ORDER = ("nav", "params", "player", "account", "status")
+
+
+class SectionHeaderButton(QPushButton):
+    """Cabeçalho: clique recolhe/expande; arrastar reordena a seção."""
+
+    drag_started = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._press_pos = QPoint()
+        self._dragging = False
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+            self._dragging = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            event.buttons() & Qt.MouseButton.LeftButton
+            and not self._dragging
+            and (event.position().toPoint() - self._press_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self._dragging = True
+            self.drag_started.emit()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._dragging:
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
 
 class CollapsibleSection(QFrame):
-    """Seção lateral expansível que mantém um cabeçalho sempre visível."""
+    """Seção lateral expansível, com drag-and-drop para reordenar."""
 
     expanded_changed = Signal(bool)
+    reorder_requested = Signal(str, str)  # source_id, target_id (inserir antes)
 
     def __init__(
         self,
         title: str,
         content: QWidget,
+        section_id: str,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._title = title
+        self.section_id = section_id
         self._expanded = True
         self.setObjectName("SidebarSection")
+        self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 8)
         layout.setSpacing(5)
 
-        self.toggle = QPushButton()
+        self.toggle = SectionHeaderButton()
         self.toggle.setObjectName("SectionToggle")
         self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle.clicked.connect(lambda: self.set_expanded(not self._expanded))
+        self.toggle.drag_started.connect(self._start_drag)
         layout.addWidget(self.toggle)
 
         self.content = content
-        layout.addWidget(content)
+        layout.addWidget(content, 1)
         self._update_header()
+        self._sync_size_policy()
 
     def is_expanded(self) -> bool:
         return self._expanded
@@ -78,11 +124,23 @@ class CollapsibleSection(QFrame):
         self._expanded = expanded
         self.content.setVisible(expanded)
         self._update_header()
+        self._sync_size_policy()
         self.expanded_changed.emit(expanded)
 
     def apply_appearance(self, theme_name: str) -> None:
         self._discrete = is_discrete(theme_name)
+        margins = (6, 4, 6, 6) if self._discrete else (8, 6, 8, 8)
+        self.layout().setContentsMargins(*margins)
+        self.layout().setSpacing(3 if self._discrete else 5)
         self._update_header()
+
+    def _sync_size_policy(self) -> None:
+        vertical = (
+            QSizePolicy.Policy.Expanding
+            if self._expanded
+            else QSizePolicy.Policy.Maximum
+        )
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, vertical)
 
     def _update_header(self) -> None:
         discrete = getattr(self, "_discrete", False)
@@ -90,12 +148,62 @@ class CollapsibleSection(QFrame):
             icon = "-" if self._expanded else "+"
         else:
             icon = "▼" if self._expanded else "▶"
-        self.toggle.setText(f"{icon}  {self._title}")
+        grip = "::" if discrete else "⋮⋮"
+        self.toggle.setText(f"{grip}  {icon}  {self._title}")
         self.toggle.setToolTip(
-            f"Recolher {self._title.lower()}"
-            if self._expanded
-            else f"Expandir {self._title.lower()}"
+            "Arraste para reordenar · "
+            + (
+                f"Recolher {self._title.lower()}"
+                if self._expanded
+                else f"Expandir {self._title.lower()}"
+            )
         )
+
+    def _start_drag(self) -> None:
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(SECTION_MIME, QByteArray(self.section_id.encode("utf-8")))
+        drag.setMimeData(mime)
+        pixmap = self.grab()
+        if not pixmap.isNull():
+            scaled = pixmap.scaledToWidth(
+                min(220, pixmap.width()),
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            drag.setPixmap(scaled)
+            drag.setHotSpot(QPoint(16, 12))
+        drag.exec(Qt.DropAction.MoveAction)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(SECTION_MIME):
+            source = bytes(event.mimeData().data(SECTION_MIME)).decode("utf-8")
+            if source != self.section_id:
+                event.acceptProposedAction()
+                self.setProperty("dropTarget", True)
+                self.style().unpolish(self)
+                self.style().polish(self)
+                return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self.setProperty("dropTarget", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        event.accept()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        self.setProperty("dropTarget", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        if not event.mimeData().hasFormat(SECTION_MIME):
+            event.ignore()
+            return
+        source = bytes(event.mimeData().data(SECTION_MIME)).decode("utf-8")
+        if source and source != self.section_id:
+            self.reorder_requested.emit(source, self.section_id)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
 
 class FarmWorkspace(QWidget):
@@ -293,11 +401,12 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda _=False, i=idx: self._switch_page(i))
             nav_layout.addWidget(btn)
             self.nav_buttons.append(btn)
-        self.nav_section = CollapsibleSection("Navegação", nav_body)
-        sb.addWidget(self.nav_section)
+        self.nav_section = CollapsibleSection("Navegação", nav_body, "nav")
 
-        player_slot_index = sb.count()
-        sb.addStretch()
+        self.sidebar_params = SidebarFarmParams()
+        self.params_section = CollapsibleSection(
+            "Parâmetros", self.sidebar_params, "params"
+        )
 
         account_body = QWidget()
         ac = QVBoxLayout(account_body)
@@ -316,9 +425,8 @@ class MainWindow(QMainWindow):
         btn_save_creds.clicked.connect(self._save_credentials_from_sidebar)
         ac.addWidget(btn_save_creds)
         self.account_section = CollapsibleSection(
-            "Conta Treblo (opcional)", account_body
+            "Conta Treblo (opcional)", account_body, "account"
         )
-        sb.addWidget(self.account_section)
 
         status_body = QWidget()
         sc = QVBoxLayout(status_body)
@@ -334,8 +442,9 @@ class MainWindow(QMainWindow):
         self.status_sub.setWordWrap(True)
         sc.addWidget(self.status_label)
         sc.addWidget(self.status_sub)
-        self.status_section = CollapsibleSection("Status da sessão", status_body)
-        sb.addWidget(self.status_section)
+        self.status_section = CollapsibleSection(
+            "Status da sessão", status_body, "status"
+        )
 
         self.btn_login = QPushButton()
         self.btn_login.clicked.connect(self.open_login)
@@ -368,15 +477,34 @@ class MainWindow(QMainWindow):
             self.config.login_email, self.config.login_password
         )
         self.browser_panel.set_theme(self.config.theme)
-        player_spacer = sb.takeAt(player_slot_index)
-        del player_spacer
         self.project_player = ProjectPlayer(self.browser_panel)
-        self._player_sidebar_index = player_slot_index
-        sb.insertWidget(player_slot_index, self.project_player, 1)
+        self.player_host = QWidget()
+        self.player_host_layout = QVBoxLayout(self.player_host)
+        self.player_host_layout.setContentsMargins(0, 0, 0, 0)
+        self.player_host_layout.setSpacing(0)
+        self.player_host_layout.addWidget(self.project_player, 1)
+        self.player_section = CollapsibleSection("Player", self.player_host, "player")
+        self.player_section.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding
+        )
         self.player_placeholder = QLabel("Player ampliado →")
         self.player_placeholder.setObjectName("MutedText")
         self.player_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.player_placeholder.hide()
+
+        self._sidebar_sections: dict[str, CollapsibleSection] = {
+            "nav": self.nav_section,
+            "params": self.params_section,
+            "player": self.player_section,
+            "account": self.account_section,
+            "status": self.status_section,
+        }
+        self._section_order = list(DEFAULT_SECTION_ORDER)
+        self._sidebar_footer_widgets = (self.btn_login, self.btn_settings)
+        for section in self._sidebar_sections.values():
+            section.reorder_requested.connect(self._on_section_reorder)
+        self._apply_section_order(self._section_order)
+
         self.create_panel = CreateAutomationPanel()
         self.farm_panel = FarmPanel()
         self.history_panel = HistoryPanel()
@@ -413,8 +541,12 @@ class MainWindow(QMainWindow):
         self.project_player.show_browser_requested.connect(
             lambda: self.set_browser_visible(True)
         )
+        self.player_section.expanded_changed.connect(
+            self._on_player_section_expanded
+        )
 
         self._restore_ui_preferences()
+        self.farm_panel.attach_sidebar_params(self.sidebar_params)
         self._connect_preference_persistence()
         self.apply_appearance(self.config.theme)
         self._switch_page(self._last_nav_index)
@@ -423,6 +555,7 @@ class MainWindow(QMainWindow):
         )
         if self._setting_bool("browser_hidden", False):
             self.set_browser_visible(False)
+        self._sync_player_section_stretch()
         self.reload_history()
 
     def apply_appearance(self, theme_name: str) -> None:
@@ -470,8 +603,11 @@ class MainWindow(QMainWindow):
             self.farm_panel,
             self.history_panel,
             self.project_player,
+            self.sidebar_params,
             self.farm_workspace,
             self.nav_section,
+            self.params_section,
+            self.player_section,
             self.account_section,
             self.status_section,
             self.password_input,
@@ -489,6 +625,7 @@ class MainWindow(QMainWindow):
             "Navegador oculto" if discrete else "Navegador oculto — player em tela ampla"
         )
         self.player_placeholder.setText("Player →" if discrete else "Player ampliado →")
+        self._sync_player_section_stretch()
 
     def set_browser_visible(self, visible: bool) -> None:
         """Mostra/oculta o navegador; com navegador oculto o player ocupa a área principal."""
@@ -496,21 +633,17 @@ class MainWindow(QMainWindow):
         hidden = not visible
         if self._browser_hidden == hidden and (
             (hidden and self.project_player.parent() is self.player_stage)
-            or (visible and self.project_player.parent() is self.sidebar)
+            or (visible and self.project_player.parent() is self.player_host)
         ):
             return
 
         self._browser_hidden = hidden
-        sb = self.sidebar.layout()
-        assert isinstance(sb, QVBoxLayout)
 
         if hidden:
-            index = sb.indexOf(self.project_player)
-            if index >= 0:
-                self._player_sidebar_index = index
-                sb.removeWidget(self.project_player)
+            if self.project_player.parent() is self.player_host:
+                self.player_host_layout.removeWidget(self.project_player)
                 self.player_placeholder.show()
-                sb.insertWidget(index, self.player_placeholder, 0)
+                self.player_host_layout.addWidget(self.player_placeholder)
             stage_layout = self.player_stage.layout()
             assert isinstance(stage_layout, QVBoxLayout)
             if self.project_player.parent() is not self.player_stage:
@@ -521,19 +654,84 @@ class MainWindow(QMainWindow):
             stage_layout = self.player_stage.layout()
             if isinstance(stage_layout, QVBoxLayout):
                 stage_layout.removeWidget(self.project_player)
-            placeholder_index = sb.indexOf(self.player_placeholder)
-            if placeholder_index >= 0:
-                sb.removeWidget(self.player_placeholder)
+            if self.player_placeholder.parent() is self.player_host:
+                self.player_host_layout.removeWidget(self.player_placeholder)
                 self.player_placeholder.hide()
-                insert_at = placeholder_index
-            else:
-                insert_at = max(0, self._player_sidebar_index)
-            sb.insertWidget(insert_at, self.project_player, 1)
+            if self.project_player.parent() is not self.player_host:
+                self.player_host_layout.addWidget(self.project_player, 1)
             self.project_player.set_expanded_mode(False)
             page_map = {0: 0, 1: 1, 2: 0, 3: 2}
             self.stack.setCurrentIndex(page_map.get(self._last_nav_index, 0))
 
+        self._sync_player_section_stretch()
         self._schedule_preferences_save()
+
+    def _on_player_section_expanded(self, expanded: bool) -> None:
+        self._sync_player_section_stretch(expanded)
+        self._schedule_preferences_save()
+
+    def _on_section_reorder(self, source_id: str, target_id: str) -> None:
+        if source_id == target_id:
+            return
+        order = [sid for sid in self._section_order if sid in self._sidebar_sections]
+        if source_id not in order or target_id not in order:
+            return
+        order.remove(source_id)
+        order.insert(order.index(target_id), source_id)
+        self._apply_section_order(order)
+        self._schedule_preferences_save()
+
+    def _apply_section_order(self, order: list[str]) -> None:
+        """Reinsere as seções arrastáveis na ordem pedida (antes de Login/Config)."""
+        valid: list[str] = []
+        for sid in order:
+            if sid in self._sidebar_sections and sid not in valid:
+                valid.append(sid)
+        for sid in DEFAULT_SECTION_ORDER:
+            if sid not in valid:
+                valid.append(sid)
+        self._section_order = valid
+
+        sb = self.sidebar.layout()
+        if not isinstance(sb, QVBoxLayout):
+            return
+
+        for section in self._sidebar_sections.values():
+            sb.removeWidget(section)
+            section.setParent(self.sidebar)
+
+        insert_at = sb.indexOf(self.btn_login)
+        if insert_at < 0:
+            insert_at = sb.count()
+
+        for offset, sid in enumerate(valid):
+            section = self._sidebar_sections[sid]
+            stretch = (
+                1
+                if sid == "player"
+                and section.is_expanded()
+                and not self._browser_hidden
+                else 0
+            )
+            sb.insertWidget(insert_at + offset, section, stretch)
+
+        self._sync_player_section_stretch()
+
+    def _sync_player_section_stretch(self, expanded: bool | None = None) -> None:
+        """Só ocupa espaço vertical extra quando a seção do player está aberta."""
+        if expanded is None:
+            expanded = self.player_section.is_expanded() and not self._browser_hidden
+        sb = self.sidebar.layout()
+        if not isinstance(sb, QVBoxLayout):
+            return
+        index = sb.indexOf(self.player_section)
+        if index >= 0:
+            sb.setStretch(index, 1 if expanded else 0)
+        self.player_section._sync_size_policy()
+        if not self.player_section.is_expanded():
+            self.player_section.setSizePolicy(
+                QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
+            )
 
     @staticmethod
     def _to_grayscale(pixmap: QPixmap) -> QPixmap:
@@ -697,8 +895,18 @@ class MainWindow(QMainWindow):
             self.sidebar.hide()
             self._refresh_sidebar_toggle(True)
 
+        saved_order = self.config.value("sidebar_section_order")
+        if isinstance(saved_order, list) and saved_order:
+            self._apply_section_order([str(item) for item in saved_order])
+
         self.nav_section.set_expanded(
             not self._setting_bool("nav_section_collapsed", False)
+        )
+        self.params_section.set_expanded(
+            not self._setting_bool("params_section_collapsed", False)
+        )
+        self.player_section.set_expanded(
+            not self._setting_bool("player_section_collapsed", False)
         )
         self.account_section.set_expanded(
             not self._setting_bool("account_section_collapsed", False)
@@ -713,6 +921,7 @@ class MainWindow(QMainWindow):
         )
         for section in (
             self.nav_section,
+            self.params_section,
             self.account_section,
             self.status_section,
         ):
@@ -753,8 +962,11 @@ class MainWindow(QMainWindow):
             "last_nav_index": self._last_nav_index,
             "sidebar_collapsed": not self.sidebar.isVisible(),
             "nav_section_collapsed": not self.nav_section.is_expanded(),
+            "params_section_collapsed": not self.params_section.is_expanded(),
+            "player_section_collapsed": not self.player_section.is_expanded(),
             "account_section_collapsed": not self.account_section.is_expanded(),
             "status_section_collapsed": not self.status_section.is_expanded(),
+            "sidebar_section_order": list(self._section_order),
             "farm_parameters_collapsed": not self.farm_panel.isVisible(),
             "farm_splitter_sizes": self.farm_workspace.splitter.sizes(),
             "create_title": self.create_panel.title_input.text(),

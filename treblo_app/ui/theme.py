@@ -102,6 +102,10 @@ QPushButton#NavButton[active="true"] {
     border-radius: 10px;
 }
 
+#SidebarSection[dropTarget="true"] {
+    border: 1px dashed #7dffa8;
+}
+
 QPushButton#SectionToggle {
     background-color: transparent;
     color: #e6e9f0;
@@ -120,6 +124,12 @@ QPushButton#SectionToggle:hover {
     background-color: #11151f;
     border: 1px solid #2b3348;
     border-radius: 10px;
+}
+
+#PlayerInline {
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
 }
 
 QPushButton#ScoreButton {

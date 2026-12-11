@@ -24,6 +24,161 @@ from treblo_app.ui.create_panel import parse_tags
 from treblo_app.ui.theme import is_discrete
 
 
+def _sync_text(source: QLineEdit | QPlainTextEdit, target: QLineEdit | QPlainTextEdit) -> None:
+    if isinstance(source, QPlainTextEdit):
+        value = source.toPlainText()
+        if target.toPlainText() != value:  # type: ignore[union-attr]
+            target.blockSignals(True)
+            target.setPlainText(value)  # type: ignore[union-attr]
+            target.blockSignals(False)
+    else:
+        value = source.text()
+        if target.text() != value:  # type: ignore[union-attr]
+            target.blockSignals(True)
+            target.setText(value)  # type: ignore[union-attr]
+            target.blockSignals(False)
+
+
+def _sync_spin(source: QSpinBox | QDoubleSpinBox, target: QSpinBox | QDoubleSpinBox) -> None:
+    if source.value() != target.value():
+        target.blockSignals(True)
+        target.setValue(source.value())
+        target.blockSignals(False)
+
+
+def _sync_combo(source: QComboBox, target: QComboBox) -> None:
+    if source.currentIndex() != target.currentIndex():
+        target.blockSignals(True)
+        target.setCurrentIndex(source.currentIndex())
+        target.blockSignals(False)
+
+
+class SidebarFarmParams(QWidget):
+    """Parâmetros compactos de criação automática (estilo, caractere, ciclo)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(4)
+        form.setHorizontalSpacing(6)
+
+        self.character_input = QLineEdit("#")
+        self.character_input.setMaxLength(20)
+        self.character_input.setPlaceholderText("#")
+        form.addRow("Caractere:", self.character_input)
+
+        repeat_row = QHBoxLayout()
+        self.repeat_min = QSpinBox()
+        self.repeat_min.setRange(1, 1000)
+        self.repeat_min.setValue(1)
+        self.repeat_max = QSpinBox()
+        self.repeat_max.setRange(1, 1000)
+        self.repeat_max.setValue(10)
+        repeat_row.addWidget(self.repeat_min)
+        repeat_row.addWidget(QLabel("–"))
+        repeat_row.addWidget(self.repeat_max)
+        form.addRow("Repetições:", repeat_row)
+
+        self.tags_input = QPlainTextEdit()
+        self.tags_input.setPlaceholderText("Estilos (um por linha)")
+        self.tags_input.setPlainText("\n".join(FARM_STYLE_TAGS))
+        self.tags_input.setFixedHeight(64)
+        form.addRow("Estilo:", self.tags_input)
+
+        cycle_row = QHBoxLayout()
+        self.interval_value = QDoubleSpinBox()
+        self.interval_value.setRange(0.1, 999999.0)
+        self.interval_value.setDecimals(1)
+        self.interval_value.setValue(20.0)
+        self.interval_unit = QComboBox()
+        self.interval_unit.addItem("seg", 1.0)
+        self.interval_unit.addItem("min", 60.0)
+        self.interval_unit.addItem("h", 3600.0)
+        cycle_row.addWidget(self.interval_value, 1)
+        cycle_row.addWidget(self.interval_unit)
+        form.addRow("Ciclo:", cycle_row)
+        layout.addLayout(form)
+
+        self.hint = QLabel(
+            "Repetições = vezes aleatórias do caractere no prompt. "
+            "Ciclo = intervalo entre criações automáticas."
+        )
+        self.hint.setObjectName("MutedText")
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+        self._theme_name = "normal"
+        self._farm: FarmPanel | None = None
+
+    def apply_appearance(self, theme_name: str) -> None:
+        self._theme_name = theme_name
+        discrete = is_discrete(theme_name)
+        self.tags_input.setFixedHeight(52 if discrete else 64)
+        self.hint.setText(
+            "Caractere × faixa aleatória · ciclo entre criações"
+            if discrete
+            else (
+                "Repetições = vezes aleatórias do caractere no prompt. "
+                "Ciclo = intervalo entre criações automáticas."
+            )
+        )
+        self.interval_unit.setItemText(0, "seg" if discrete else "segundos")
+        self.interval_unit.setItemText(1, "min" if discrete else "minutos")
+        self.interval_unit.setItemText(2, "h" if discrete else "horas")
+
+    def bind_farm_panel(self, farm: FarmPanel) -> None:
+        """Espelha os campos com o painel Farm (fonte compartilhada)."""
+        self._farm = farm
+        pairs = (
+            (self.character_input, farm.character_input),
+            (self.tags_input, farm.tags_input),
+        )
+        for left, right in pairs:
+            if isinstance(left, QPlainTextEdit):
+                left.textChanged.connect(lambda _=None, a=left, b=right: _sync_text(a, b))
+                right.textChanged.connect(lambda _=None, a=right, b=left: _sync_text(a, b))
+            else:
+                left.textChanged.connect(lambda _t=None, a=left, b=right: _sync_text(a, b))
+                right.textChanged.connect(lambda _t=None, a=right, b=left: _sync_text(a, b))
+
+        for left, right in (
+            (self.repeat_min, farm.repeat_min),
+            (self.repeat_max, farm.repeat_max),
+            (self.interval_value, farm.interval_value),
+        ):
+            left.valueChanged.connect(lambda _v=None, a=left, b=right: _sync_spin(a, b))
+            right.valueChanged.connect(lambda _v=None, a=right, b=left: _sync_spin(a, b))
+
+        self.interval_unit.currentIndexChanged.connect(
+            lambda _i=None: _sync_combo(self.interval_unit, farm.interval_unit)
+        )
+        farm.interval_unit.currentIndexChanged.connect(
+            lambda _i=None: _sync_combo(farm.interval_unit, self.interval_unit)
+        )
+        # Copia estado inicial do Farm (já restaurado das preferências).
+        _sync_text(farm.character_input, self.character_input)
+        _sync_text(farm.tags_input, self.tags_input)
+        _sync_spin(farm.repeat_min, self.repeat_min)
+        _sync_spin(farm.repeat_max, self.repeat_max)
+        _sync_spin(farm.interval_value, self.interval_value)
+        _sync_combo(farm.interval_unit, self.interval_unit)
+
+    def set_inputs_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.character_input,
+            self.repeat_min,
+            self.repeat_max,
+            self.tags_input,
+            self.interval_value,
+            self.interval_unit,
+        ):
+            widget.setEnabled(enabled)
+
+
 class FarmPanel(QWidget):
     """Farm parametrizável: prompt repetido, estilos, projeto e ciclo."""
 
@@ -244,6 +399,9 @@ class FarmPanel(QWidget):
             self.interval_unit,
         ):
             widget.setEnabled(not running)
+        sidebar = getattr(self, "_sidebar_params", None)
+        if sidebar is not None:
+            sidebar.set_inputs_enabled(not running)
         if running:
             self.status_line.setText("Rodando — primeira criação imediata")
             self.status_line.setObjectName("AccentText")
@@ -252,3 +410,7 @@ class FarmPanel(QWidget):
             self.status_line.setObjectName("MutedText")
         self.status_line.style().unpolish(self.status_line)
         self.status_line.style().polish(self.status_line)
+
+    def attach_sidebar_params(self, sidebar: SidebarFarmParams) -> None:
+        self._sidebar_params = sidebar
+        sidebar.bind_farm_panel(self)

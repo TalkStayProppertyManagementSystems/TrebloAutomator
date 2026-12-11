@@ -118,16 +118,50 @@ def bind_profile_cookies(profile: QWebEngineProfile, jar: SessionCookieJar) -> N
     store.loadAllCookies()
 
 
-def restore_profile_cookies(profile: QWebEngineProfile, state_path: Path) -> int:
-    """Reaplica cookies exportados quando o perfil WebEngine não os carregou."""
+def load_storage_state(state_path: Path) -> dict:
     path = Path(state_path)
     if not path.is_file():
-        return 0
+        return {"cookies": [], "origins": []}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return 0
+        return {"cookies": [], "origins": []}
+    if not isinstance(payload, dict):
+        return {"cookies": [], "origins": []}
+    return {
+        "cookies": list(payload.get("cookies") or []),
+        "origins": list(payload.get("origins") or []),
+    }
 
+
+def local_storage_for_origin(state_path: Path, page_url: str) -> list[dict]:
+    """Itens de localStorage salvos para a origem da página atual."""
+    payload = load_storage_state(state_path)
+    try:
+        current = QUrl(page_url)
+        current_origin = f"{current.scheme()}://{current.host()}"
+        if current.port() > 0:
+            current_origin = f"{current_origin}:{current.port()}"
+    except Exception:
+        return []
+    items: list[dict] = []
+    for origin_entry in payload.get("origins") or []:
+        if not isinstance(origin_entry, dict):
+            continue
+        origin = str(origin_entry.get("origin") or "").rstrip("/")
+        if not origin or origin != current_origin.rstrip("/"):
+            continue
+        raw_items = origin_entry.get("localStorage") or []
+        if isinstance(raw_items, list):
+            items.extend(
+                item for item in raw_items if isinstance(item, dict) and item.get("name")
+            )
+    return items
+
+
+def restore_profile_cookies(profile: QWebEngineProfile, state_path: Path) -> int:
+    """Reaplica cookies exportados quando o perfil WebEngine não os carregou."""
+    payload = load_storage_state(state_path)
     restored = 0
     store = profile.cookieStore()
     for raw in payload.get("cookies") or []:

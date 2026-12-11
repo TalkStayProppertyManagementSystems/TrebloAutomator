@@ -50,6 +50,8 @@ class ProjectPlayer(QFrame):
         self.current_index = -1
         self._heard_marked: set[str] = set()
         self._request_id = 0
+        self._tracks_request_seq = 0
+        self._tracks_request_project_id = ""
         self._initial_refresh_done = False
         self._expanded_mode = False
         self.preferred_project_id = ""
@@ -329,6 +331,9 @@ class ProjectPlayer(QFrame):
         self.track_list.clear()
         self._set_controls_enabled(False)
         self.now_playing.setText("Carregando músicas…")
+        self._tracks_request_seq += 1
+        request_seq = self._tracks_request_seq
+        self._tracks_request_project_id = project_id
         script = f"""
         (async () => {{
           let cursor = null, tracks = [], guard = 0;
@@ -356,15 +361,33 @@ class ProjectPlayer(QFrame):
           return tracks;
         }})()
         """
-        self._run_async(script, self._apply_tracks)
+        self._run_async(
+            script,
+            lambda result, seq=request_seq, pid=project_id: self._apply_tracks(
+                result, request_seq=seq, project_id=pid
+            ),
+        )
 
-    def _apply_tracks(self, result: Any) -> None:
+    def _apply_tracks(
+        self,
+        result: Any,
+        *,
+        request_seq: int | None = None,
+        project_id: str | None = None,
+    ) -> None:
+        # Descarta respostas atrasadas quando o usuário já trocou de projeto.
+        if request_seq is not None and request_seq != self._tracks_request_seq:
+            return
+        expected_project = project_id or self._tracks_request_project_id
+        current_project = str(self.project_combo.currentData() or "")
+        if expected_project and current_project and expected_project != current_project:
+            return
         if not isinstance(result, list):
             self.now_playing.setText(f"Não foi possível listar músicas: {result}")
             return
-        project_id = str(self.project_combo.currentData() or "")
-        target_url = f"https://treblo.com/editor/{project_id}"
-        if project_id and target_url not in self.browser_panel.view.url().toString():
+        active_project = current_project or expected_project
+        target_url = f"https://treblo.com/editor/{active_project}"
+        if active_project and target_url not in self.browser_panel.view.url().toString():
             self.browser_panel.view.setUrl(QUrl(target_url))
         self.tracks = [dict(track) for track in result]
         self.track_list.clear()
@@ -811,8 +834,7 @@ class ProjectPlayer(QFrame):
                 || button.textContent
                 || ''
               ).toLowerCase();
-              const looksLikeHeart = /favou?rite|like|heart|amor|favorit/.test(label)
-                || !!button.querySelector('svg');
+              const looksLikeHeart = /favou?rite|like|heart|amor|favorit/.test(label);
               if (!looksLikeHeart) continue;
               const svg = button.querySelector('svg');
               if (svg) {{

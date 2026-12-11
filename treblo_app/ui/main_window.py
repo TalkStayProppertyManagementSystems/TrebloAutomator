@@ -791,8 +791,8 @@ class MainWindow(QMainWindow):
             self.config.create_url,
             self.config.use_system_chrome,
             self.config.headless,
-            "http://127.0.0.1:9222",
-            True,  # conecta no Chromium embutido via CDP
+            self.config.cdp_url or "http://127.0.0.1:9222",
+            bool(self.config.attach_existing_chrome),
             str(self.config.storage_state_path),
         )
 

@@ -135,9 +135,9 @@ class SettingsDialog(QDialog):
         btn_dir.clicked.connect(self._choose_dir)
         dir_row.addWidget(self.profile_input)
         dir_row.addWidget(btn_dir)
-        form.addRow("Perfil do navegador:", dir_row)
+        form.addRow("Perfil Playwright (automação):", dir_row)
 
-        self.attach_cb = QCheckBox("Usar Chrome já aberto (perfil/login reais)")
+        self.attach_cb = QCheckBox("Anexar via CDP ao Chrome/Chromium já aberto")
         self.attach_cb.setChecked(config.attach_existing_chrome)
         form.addRow("", self.attach_cb)
 
@@ -156,9 +156,9 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
 
         tip = QLabel(
-            "Por padrão o app conecta no seu Chrome. Se ele já estiver aberto "
-            "sem porta de debug, reinicia o Chrome uma vez (mesmo perfil) e "
-            "continua. Fechar o app NÃO fecha o Chrome."
+            "O login visual usa o navegador embutido (WebEngine). "
+            "Os campos acima controlam a automação Playwright/CDP "
+            "(Create/Farm). Fechar o app não fecha o Chrome externo."
         )
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #8b93a7; font-size: 12px;")
@@ -181,7 +181,7 @@ class SettingsDialog(QDialog):
 
     def _choose_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(
-            self, "Pasta do perfil do navegador", self.profile_input.text()
+            self, "Pasta do perfil Playwright (automação)", self.profile_input.text()
         )
         if d:
             self.profile_input.setText(d)

@@ -25,9 +25,13 @@ powershell -ExecutionPolicy Bypass -File .\build_install.ps1
 
 O script compila o aplicativo com PyInstaller, instala em `%LOCALAPPDATA%\Programs\TrebloAutomator` e atualiza os atalhos do Windows.
 
+## Especificação
+
+Documentação funcional e técnica em [`specs/`](specs/README.md).
+
 ## Segurança
 
-Perfis de navegador, cookies, sessões, bancos de dados e configurações locais não fazem parte deste repositório. Nunca adicione o diretório `data/`, arquivos `.env` ou estados de sessão ao controle de versão.
+Perfis de navegador, cookies, sessões, bancos de dados e configurações locais não fazem parte deste repositório. Nunca adicione o diretório `data/`, arquivos `.env`, estados de sessão, credenciais ou dumps de perfil ao controle de versão. A pasta `specs/` também não deve conter segredos.
 
 ## Direitos
 

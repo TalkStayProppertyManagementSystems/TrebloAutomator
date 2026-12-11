@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from treblo_app.session_cookies import (
     SessionCookieJar,
     bind_profile_cookies,
+    local_storage_for_origin,
     restore_profile_cookies,
 )
 from treblo_app.ui.theme import is_monochrome, site_css_for
@@ -293,6 +294,27 @@ class BrowserPanel(QWidget):
         if percent < 100:
             self.session_label.setText(f"Carregando… {percent}%")
 
+    def _restore_local_storage(self, url: str) -> None:
+        items = local_storage_for_origin(self.storage_state_path, url)
+        if not items:
+            return
+        script = f"""
+        (() => {{
+          const items = {json.dumps(items)};
+          let applied = 0;
+          for (const item of items) {{
+            const name = String(item.name || '');
+            if (!name) continue;
+            try {{
+              localStorage.setItem(name, String(item.value || ''));
+              applied += 1;
+            }} catch (_) {{}}
+          }}
+          return applied;
+        }})()
+        """
+        self.page.runJavaScript(script)
+
     def _on_load_finished(self, ok: bool) -> None:
         url = self.view.url().toString()
         if not ok:
@@ -300,6 +322,7 @@ class BrowserPanel(QWidget):
             self.status_message.emit(f"Falha ao carregar: {url}")
             return
         self._apply_site_theme()
+        self._restore_local_storage(url)
         low = url.lower()
         if "/login" in low:
             self._login_watch = True

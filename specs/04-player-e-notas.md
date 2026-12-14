@@ -9,6 +9,9 @@ O player lista projetos e faixas via `fetch` no WebEngine (mesma sessão do site
 - Áudio local com `QMediaPlayer` + `QAudioOutput`.
 - Modos: sequência, aleatório, repetir 1.
 - Faixa atual marcada na lista e destacada no site embutido.
+- Botão **próxima sem (heard)** pula para a próxima faixa ainda não marcada como ouvida.
+- Slider de **volume do app** (não altera o volume do sistema).
+- Slider **Pular em %** (padrão 50%): ao atingir o percentual da duração, avança automaticamente para a próxima faixa.
 
 ## Like (coração)
 

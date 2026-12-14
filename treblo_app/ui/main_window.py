@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from PySide6.QtCore import QByteArray, QMimeData, QPoint, QTimer, Qt, Signal
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from treblo_app.app_log import get_logger, log_path, setup_logging
 from treblo_app.automation_service import AutomationService
 from treblo_app.branding import brand_asset
 from treblo_app.config import AppConfig
@@ -37,6 +39,8 @@ from treblo_app.ui.theme import (
     sidebar_width,
     stylesheet_for,
 )
+
+log = get_logger("treblo.ui.main")
 
 SECTION_MIME = "application/x-treblo-sidebar-section"
 DEFAULT_SECTION_ORDER = ("nav", "params", "player", "account", "status")
@@ -320,28 +324,41 @@ class FarmWorkspace(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
+        log.warning("MainWindow.__init__ início")
         self.setWindowTitle("Treblo Automator — plano anual (sem API)")
         self.resize(1280, 860)
 
         self.config = AppConfig()
+        log.info(
+            "config pronta | theme=%s log_level=%s session_file=%s",
+            self.config.theme,
+            self.config.log_level,
+            self.config.storage_state_path.is_file(),
+        )
         self.db = JobDB(self.config.db_path)
         self.service = AutomationService()
         self._apply_config_to_service()
         self._busy = False
         self._farm_running = False
         self._farm_job_id: int | None = None
+        self._closing = False
+        self._farm_stop_clears_resume = True
         self._session_ready = self.config.storage_state_path.is_file()
         self._last_nav_index = 0
         self._preferences_timer = QTimer(self)
         self._preferences_timer.setSingleShot(True)
         self._preferences_timer.setInterval(350)
         self._preferences_timer.timeout.connect(self._save_ui_preferences)
+        self._runtime_save_timer = QTimer(self)
+        self._runtime_save_timer.setInterval(12_000)
+        self._runtime_save_timer.timeout.connect(self._save_ui_preferences)
 
         self.service.progress.connect(self._on_progress)
         self.service.login_done.connect(self._on_login_done)
         self.service.create_done.connect(self._on_create_done)
         self.service.farm_done.connect(self._on_farm_done)
         self.service.failed.connect(self._on_failed)
+        log.debug("Sinais do AutomationService conectados")
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -454,7 +471,9 @@ class MainWindow(QMainWindow):
         self.btn_settings.clicked.connect(self.open_settings)
         sb.addWidget(self.btn_settings)
 
-        root.addWidget(sidebar)
+        self._sidebar_last_width = sidebar_width(self.config.theme)
+        sidebar.setMinimumWidth(180)
+        sidebar.setMaximumWidth(560)
 
         self.sidebar_toggle = QPushButton("◀")
         self.sidebar_toggle.setObjectName("SidebarToggle")
@@ -463,9 +482,6 @@ class MainWindow(QMainWindow):
             "Recolher a barra lateral e ampliar o navegador"
         )
         self.sidebar_toggle.clicked.connect(self._toggle_sidebar)
-        root.addWidget(
-            self.sidebar_toggle, 0, Qt.AlignmentFlag.AlignTop
-        )
 
         self.browser_panel = BrowserPanel(
             profile_dir=self.config.webengine_profile_dir,
@@ -525,7 +541,29 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.create_panel)
         self.stack.addWidget(self.history_panel)
         self.stack.addWidget(self.player_stage)
-        root.addWidget(self.stack, 1)
+
+        content = QWidget()
+        content_layout = QHBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        content_layout.addWidget(
+            self.sidebar_toggle, 0, Qt.AlignmentFlag.AlignTop
+        )
+        content_layout.addWidget(self.stack, 1)
+
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setObjectName("MainSplitter")
+        self.main_splitter.setHandleWidth(5)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.addWidget(sidebar)
+        self.main_splitter.addWidget(content)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setSizes(
+            [self._sidebar_last_width, max(720, 1280 - self._sidebar_last_width)]
+        )
+        self.main_splitter.splitterMoved.connect(self._on_sidebar_resized)
+        root.addWidget(self.main_splitter, 1)
 
         self.browser_panel.session_ready.connect(self._on_embedded_session_ready)
         self.browser_panel.status_message.connect(self._on_browser_status)
@@ -557,13 +595,34 @@ class MainWindow(QMainWindow):
             self.set_browser_visible(False)
         self._sync_player_section_stretch()
         self.reload_history()
+        self._runtime_save_timer.start()
+        QTimer.singleShot(4500, self._resume_runtime_state)
+        log.warning(
+            "MainWindow.__init__ concluído | nav=%s session_ready=%s browser_hidden=%s "
+            "farm_resume=%s",
+            self._last_nav_index,
+            self._session_ready,
+            self._browser_hidden,
+            self._setting_bool("farm_resume_active", False),
+        )
 
     def apply_appearance(self, theme_name: str) -> None:
         """Ajusta tipografia, ícones e densidade conforme o modo escolhido."""
         discrete = is_discrete(theme_name)
         mono = is_monochrome(theme_name)
         mark_size = brand_mark_size(theme_name)
-        self.sidebar.setFixedWidth(sidebar_width(theme_name))
+        self.sidebar.setMinimumWidth(160 if discrete else 180)
+        self.sidebar.setMaximumWidth(560)
+        if self.sidebar.isVisible():
+            sizes = self.main_splitter.sizes()
+            current = sizes[0] if sizes else 0
+            if current <= 0:
+                width = max(
+                    self.sidebar.minimumWidth(),
+                    min(self._sidebar_last_width, self.sidebar.maximumWidth()),
+                )
+                total = max(sum(sizes), 900)
+                self.main_splitter.setSizes([width, max(400, total - width)])
 
         self.brand_mark.setFixedSize(mark_size, mark_size)
         if not self._brand_mark_source.isNull():
@@ -631,6 +690,7 @@ class MainWindow(QMainWindow):
         """Mostra/oculta o navegador; com navegador oculto o player ocupa a área principal."""
         visible = bool(visible)
         hidden = not visible
+        log.info("set_browser_visible visible=%s", visible)
         if self._browser_hidden == hidden and (
             (hidden and self.project_player.parent() is self.player_stage)
             or (visible and self.project_player.parent() is self.player_host)
@@ -751,9 +811,29 @@ class MainWindow(QMainWindow):
                 gray.setPixelColor(x, y, pixel)
         return QPixmap.fromImage(gray)
 
+    def _on_sidebar_resized(self, pos: int, index: int) -> None:  # noqa: ARG002
+        if not self.sidebar.isVisible():
+            return
+        sizes = self.main_splitter.sizes()
+        if sizes and sizes[0] > 0:
+            self._sidebar_last_width = sizes[0]
+            self._schedule_preferences_save()
+
     def _toggle_sidebar(self) -> None:
         collapsed = self.sidebar.isVisible()
-        self.sidebar.setVisible(not collapsed)
+        if collapsed:
+            sizes = self.main_splitter.sizes()
+            if sizes and sizes[0] > 0:
+                self._sidebar_last_width = sizes[0]
+            self.sidebar.hide()
+        else:
+            self.sidebar.show()
+            total = max(sum(self.main_splitter.sizes()), 900)
+            width = max(
+                self.sidebar.minimumWidth(),
+                min(self._sidebar_last_width, self.sidebar.maximumWidth()),
+            )
+            self.main_splitter.setSizes([width, max(400, total - width)])
         self._refresh_sidebar_toggle(collapsed)
         self._schedule_preferences_save()
 
@@ -773,19 +853,48 @@ class MainWindow(QMainWindow):
         self.sidebar_toggle.setFixedSize(20 if discrete else 26, 34 if discrete else 42)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        self._save_ui_preferences()
+        self._closing = True
+        log.warning(
+            "closeEvent recebido | spontaneous=%s farm_running=%s type=%s",
+            getattr(event, "spontaneous", lambda: "?")(),
+            self._farm_running,
+            type(event).__name__,
+        )
+        try:
+            if self._farm_running:
+                # Fecha com farm ativo → marca retomada e preserva parâmetros.
+                self._mark_farm_resume(self.farm_panel.get_configuration())
+                self._farm_stop_clears_resume = False
+                self.service.stop_farm()
+            # Se o farm já estava parado, a flag fica como o Stop/_on_farm_done deixaram
+            # (não apaga retomada pendente de uma sessão anterior).
+            self._save_ui_preferences()
+            log.debug("Preferências/estado salvos no closeEvent")
+        except Exception:
+            log.exception("Falha ao salvar preferências no closeEvent")
         try:
             # Garante persistência da sessão ao fechar
             self.browser_panel.export_session(auto=True)
+            log.debug("Export de sessão solicitado no closeEvent")
         except Exception:
-            pass
+            log.exception("Falha ao exportar sessão no closeEvent")
         try:
+            log.info("Encerrando AutomationService…")
             self.service.shutdown()
+            log.info("AutomationService encerrado")
         except Exception:
-            pass
+            log.exception("Falha ao encerrar AutomationService")
+        log.warning("closeEvent concluindo (super)")
         super().closeEvent(event)
 
     def _apply_config_to_service(self) -> None:
+        log.info(
+            "Aplicando config ao service | chrome=%s headless=%s attach=%s cdp=%s",
+            self.config.use_system_chrome,
+            self.config.headless,
+            self.config.attach_existing_chrome,
+            self.config.cdp_url,
+        )
         self.service.configure(
             str(self.config.browser_profile_dir),
             self.config.create_url,
@@ -797,6 +906,7 @@ class MainWindow(QMainWindow):
         )
 
     def _switch_page(self, index: int) -> None:
+        log.info("Troca de página nav_index=%s", index)
         self._last_nav_index = index
         was_hidden = self._browser_hidden
         if was_hidden:
@@ -815,8 +925,15 @@ class MainWindow(QMainWindow):
         self._schedule_preferences_save()
 
     def open_settings(self) -> None:
+        log.info("Abrindo SettingsDialog")
         dlg = SettingsDialog(self.config, self)
         if dlg.exec():
+            log.info(
+                "Settings salvas | theme=%s log_level=%s",
+                self.config.theme,
+                self.config.log_level,
+            )
+            setup_logging(self.config.log_level)
             app = QApplication.instance()
             if app is not None:
                 app.setStyleSheet(stylesheet_for(self.config.theme))
@@ -825,6 +942,12 @@ class MainWindow(QMainWindow):
             self._apply_config_to_service()
             self.email_input.setText(self.config.login_email)
             self.password_input.setText(self.config.login_password)
+            self.browser_panel.set_credentials(
+                self.config.login_email, self.config.login_password
+            )
+            self.status_sub.setText(f"Log: {self.config.log_level} → {log_path()}")
+        else:
+            log.debug("Settings canceladas")
 
     def _setting_bool(self, key: str, default: bool) -> bool:
         value = self.config.value(key, default)
@@ -878,9 +1001,33 @@ class MainWindow(QMainWindow):
         play_mode = str(self.config.value("player_mode", "sequence") or "sequence")
         play_mode_index = self.project_player.play_mode.findData(play_mode)
         self.project_player.play_mode.setCurrentIndex(max(0, play_mode_index))
+        list_order = str(
+            self.config.value("player_list_order", "newest") or "newest"
+        )
+        list_order_index = self.project_player.track_sort.findData(list_order)
+        self.project_player.track_sort.setCurrentIndex(max(0, list_order_index))
+        try:
+            volume_pct = int(self.config.value("player_volume_pct", 85) or 85)
+        except (TypeError, ValueError):
+            volume_pct = 85
+        self.project_player.set_volume_pct(volume_pct)
+        try:
+            advance_pct = int(self.config.value("player_advance_pct", 50) or 50)
+        except (TypeError, ValueError):
+            advance_pct = 50
+        self.project_player.set_advance_pct(advance_pct)
         self.project_player.preferred_project_id = str(
             self.config.value("player_project_id", "") or ""
         )
+        resume_track = str(self.config.value("player_track_id", "") or "")
+        resume_pos = int(self.config.value("player_position_ms", 0) or 0)
+        resume_play = self._setting_bool("player_was_playing", False)
+        if resume_track:
+            self.project_player.set_resume_target(
+                track_id=resume_track,
+                position_ms=resume_pos,
+                resume_play=resume_play,
+            )
 
         splitter_sizes = self.config.value("farm_splitter_sizes")
         if isinstance(splitter_sizes, list) and len(splitter_sizes) == 2:
@@ -890,6 +1037,25 @@ class MainWindow(QMainWindow):
                 )
             except (TypeError, ValueError):
                 pass
+
+        saved_sidebar_width = self.config.value("sidebar_width")
+        try:
+            width = int(saved_sidebar_width) if saved_sidebar_width is not None else 0
+        except (TypeError, ValueError):
+            width = 0
+        if width > 0:
+            self._sidebar_last_width = max(
+                self.sidebar.minimumWidth(),
+                min(width, self.sidebar.maximumWidth()),
+            )
+            if self.sidebar.isVisible():
+                total = max(sum(self.main_splitter.sizes()), 900)
+                self.main_splitter.setSizes(
+                    [
+                        self._sidebar_last_width,
+                        max(400, total - self._sidebar_last_width),
+                    ]
+                )
 
         if self._setting_bool("sidebar_collapsed", False):
             self.sidebar.hide()
@@ -942,7 +1108,10 @@ class MainWindow(QMainWindow):
             self.farm_panel.interval_value,
             self.farm_panel.interval_unit,
             self.project_player.play_mode,
+            self.project_player.track_sort,
             self.project_player.project_combo,
+            self.project_player.volume_knob,
+            self.project_player.advance_knob,
         )
         for widget in widgets:
             for signal_name in ("textChanged", "valueChanged", "currentIndexChanged"):
@@ -955,12 +1124,14 @@ class MainWindow(QMainWindow):
             self._preferences_timer.start()
 
     def _save_ui_preferences(self) -> None:
-        self.config.login_email = self.email_input.text().strip()
-        self.config.login_password = self.password_input.text()
+        self._sync_browser_credentials()
+        player_snap = self.project_player.snapshot()
+        farm_cfg = self.farm_panel.get_configuration()
         values = {
             "window_geometry": self.saveGeometry(),
             "last_nav_index": self._last_nav_index,
             "sidebar_collapsed": not self.sidebar.isVisible(),
+            "sidebar_width": int(self._sidebar_last_width),
             "nav_section_collapsed": not self.nav_section.is_expanded(),
             "params_section_collapsed": not self.params_section.is_expanded(),
             "player_section_collapsed": not self.player_section.is_expanded(),
@@ -981,38 +1152,138 @@ class MainWindow(QMainWindow):
             "farm_project_name": self.farm_panel.project_name.text(),
             "farm_interval_value": self.farm_panel.interval_value.value(),
             "farm_interval_unit": self.farm_panel.interval_unit.currentIndex(),
-            "player_mode": self.project_player.play_mode.currentData(),
-            "player_project_id": (
-                self.project_player.project_combo.currentData()
-                or self.project_player.preferred_project_id
-                or ""
-            ),
+            "farm_resume_config_json": json.dumps(farm_cfg, ensure_ascii=False),
+            "player_mode": player_snap.get("play_mode")
+            or self.project_player.play_mode.currentData(),
+            "player_list_order": player_snap.get("list_order")
+            or self.project_player.track_sort.currentData(),
+            "player_project_id": player_snap.get("project_id") or "",
+            "player_track_id": player_snap.get("track_id") or "",
+            "player_position_ms": int(player_snap.get("position_ms") or 0),
+            "player_was_playing": bool(player_snap.get("was_playing")),
+            "player_volume_pct": int(player_snap.get("volume_pct") or 85),
+            "player_advance_pct": int(player_snap.get("advance_pct") or 50),
             "browser_hidden": self._browser_hidden,
         }
+        if self._farm_running:
+            values["farm_resume_active"] = True
         for key, value in values.items():
             self.config.set_value(key, value)
+        log.debug(
+            "prefs salvas | track=%s pos=%s playing=%s farm_running=%s",
+            values.get("player_track_id"),
+            values.get("player_position_ms"),
+            values.get("player_was_playing"),
+            self._farm_running,
+        )
+
+    def _mark_farm_resume(self, config: dict[str, Any]) -> None:
+        payload = dict(config or {})
+        self.config.set_value("farm_resume_active", True)
+        self.config.set_value(
+            "farm_resume_config_json", json.dumps(payload, ensure_ascii=False)
+        )
+        log.warning(
+            "Farm marcado para retomada | project=%r interval=%s",
+            payload.get("project_name"),
+            payload.get("interval_seconds"),
+        )
+
+    def _clear_farm_resume(self) -> None:
+        self.config.set_value("farm_resume_active", False)
+        log.info("Flag de retomada do farm limpa")
+
+    def _resume_runtime_state(self) -> None:
+        """Retoma player (já agendado) e farm se estava gerando ao fechar."""
+        if self._closing:
+            return
+        should_resume_farm = self._setting_bool("farm_resume_active", False)
+        log.info(
+            "resume_runtime | farm_flag=%s farm_running=%s session_ready=%s",
+            should_resume_farm,
+            self._farm_running,
+            self._session_ready,
+        )
+        if not should_resume_farm or self._farm_running:
+            return
+        if not (
+            self._session_ready or self.config.storage_state_path.is_file()
+        ):
+            log.warning("Retomada do farm adiada: sessão ainda não pronta")
+            self.status_sub.setText("Aguardando sessão para retomar o farm…")
+            QTimer.singleShot(8_000, self._resume_runtime_state)
+            return
+
+        raw = str(self.config.value("farm_resume_config_json", "") or "")
+        config: dict[str, Any] = {}
+        if raw:
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    config = loaded
+            except (TypeError, ValueError):
+                log.exception("farm_resume_config_json inválido")
+        if not config:
+            config = self.farm_panel.get_configuration()
+        else:
+            self.farm_panel.apply_configuration(config)
+
+        self.status_label.setText("Farm: retomando…")
+        self.status_sub.setText(
+            f"Retomando geração · projeto {config.get('project_name') or '?'}"
+        )
+        self.farm_panel.append_log("Retomando farm automaticamente após reabertura…")
+        self._switch_page(2)
+        self.start_farm(config)
+
+    def _sync_browser_credentials(self) -> None:
+        email = self.email_input.text().strip()
+        password = self.password_input.text()
+        self.config.login_email = email
+        self.config.login_password = password
+        self.browser_panel.set_credentials(email, password)
 
     def _save_credentials_from_sidebar(self) -> None:
-        self.config.login_email = self.email_input.text().strip()
-        self.config.login_password = self.password_input.text()
-        QMessageBox.information(
-            self,
-            "Credenciais",
-            "Salvo neste PC.\n"
-            "No Browser, o app preenche e-mail/senha sozinho.\n"
-            "CAPTCHA (se aparecer) você marca manualmente.",
-        )
+        self._sync_browser_credentials()
+        has_both = bool(self.config.login_email and self.config.login_password)
+        if has_both:
+            self.set_browser_visible(True)
+            self._switch_page(0)
+            self.status_label.setText("Sessão: login automático")
+            self.status_sub.setText(
+                "Preenchendo e-mail/senha salvos no Browser…"
+            )
+            self.browser_panel.open_login(autofill=True)
+            QMessageBox.information(
+                self,
+                "Credenciais",
+                "Salvo neste PC.\n"
+                "O Browser vai preencher e-mail/senha agora.\n"
+                "Se aparecer CAPTCHA, marque e clique Log in.",
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Credenciais",
+                "Informe e-mail e senha para o login automático.",
+            )
 
     def open_login(self) -> None:
-        self.config.login_email = self.email_input.text().strip()
-        self.config.login_password = self.password_input.text()
+        self._sync_browser_credentials()
         self.set_browser_visible(True)
         self._switch_page(0)
-        self.status_label.setText("Sessão: login manual no Browser")
-        self.status_sub.setText(
-            "Digite no site, marque o CAPTCHA e clique Log in."
-        )
-        self.browser_panel.open_login()
+        if self.config.has_credentials:
+            self.status_label.setText("Sessão: login automático")
+            self.status_sub.setText(
+                "Preenchendo e-mail/senha. CAPTCHA, se aparecer, é manual."
+            )
+            self.browser_panel.open_login(autofill=True)
+        else:
+            self.status_label.setText("Sessão: login no Browser")
+            self.status_sub.setText(
+                "Salve e-mail/senha em Conta Treblo ou digite no site."
+            )
+            self.browser_panel.open_login(autofill=False)
 
     def _on_browser_status(self, msg: str) -> None:
         self.status_sub.setText(msg[:120])
@@ -1027,6 +1298,9 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Sessão: salva neste PC")
         self.status_sub.setText("Login guardado — pode usar Create / Farm.")
         QTimer.singleShot(500, self.project_player.refresh_projects)
+        # Se fechou gerando e a sessão só ficou pronta agora, retoma o farm.
+        if self._setting_bool("farm_resume_active", False) and not self._farm_running:
+            QTimer.singleShot(1200, self._resume_runtime_state)
         if not auto:
             QMessageBox.information(
                 self,
@@ -1039,7 +1313,7 @@ class MainWindow(QMainWindow):
         if self._busy or self._farm_running:
             QMessageBox.information(self, "Aguarde", "Já existe uma automação em andamento.")
             return
-        if not self._ensure_session():
+        if not self._refresh_storage_for_automation() and not self._ensure_session():
             return
 
         job_id = self.db.create_job(title=title, tags=tags, lyrics=lyrics, prompt=prompt)
@@ -1066,7 +1340,34 @@ class MainWindow(QMainWindow):
         self.open_login()
         return False
 
+    def _refresh_storage_for_automation(self) -> bool:
+        """Exporta cookies/localStorage frescos do Browser embutido antes do Farm."""
+        path = self.config.storage_state_path
+        try:
+            from treblo_app.automator import _cdp_ready, _embedded_cdp_url
+            from treblo_app.cdp_session import export_cdp_storage_state
+
+            embedded = _embedded_cdp_url()
+            if _cdp_ready(embedded):
+                export_cdp_storage_state(embedded, path)
+                self.service.apply_storage_state(str(path))
+                self._session_ready = True
+                log.warning("Sessão exportada via CDP embutido → %s", path)
+                return True
+        except Exception:
+            log.exception("Export CDP embutido falhou; tentando cookie jar")
+        try:
+            self.browser_panel.export_session(auto=True)
+        except Exception:
+            log.exception("Export via cookie jar falhou")
+        ok = path.is_file()
+        if ok:
+            self._session_ready = True
+            self.service.apply_storage_state(str(path))
+        return ok
+
     def start_farm(self, farm_config: object = None) -> None:
+        log.warning("UI start_farm solicitado")
         if self._busy or self._farm_running:
             QMessageBox.information(self, "Aguarde", "Já existe uma automação em andamento.")
             return
@@ -1078,7 +1379,8 @@ class MainWindow(QMainWindow):
             self.farm_panel.set_tags(farm_config)
             config = self.farm_panel.get_configuration()
         elif isinstance(farm_config, dict):
-            config = dict(farm_config)
+            self.farm_panel.apply_configuration(farm_config)
+            config = self.farm_panel.get_configuration()
         else:
             config = self.farm_panel.get_configuration()
         farm_tags = list(config.get("tags") or [])
@@ -1090,8 +1392,12 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if not self._refresh_storage_for_automation() and not self._ensure_session():
+            return
+
         self._farm_running = True
         self._busy = True
+        self._farm_stop_clears_resume = True
         self.farm_panel.set_running(True)
         self.farm_panel.clear_log()
         self.farm_panel.refresh_project_label()
@@ -1104,6 +1410,7 @@ class MainWindow(QMainWindow):
             f"Projeto: {config['project_name']} · "
             f"ciclo: {config['interval_value']:g} {config['interval_unit']}"
         )
+        self.farm_panel.append_log("Sessão do Browser embutido sincronizada.")
 
         job_id = self.db.create_job(
             title=f"Farm {config['project_name']}",
@@ -1123,11 +1430,14 @@ class MainWindow(QMainWindow):
             f"Projeto {config['project_name']} · "
             f"ciclo {config['interval_seconds']:g}s"
         )
+        self._mark_farm_resume(config)
         self.service.start_farm(config)
 
     def stop_farm(self) -> None:
         if not self._farm_running:
             return
+        if self._farm_stop_clears_resume:
+            self._clear_farm_resume()
         self.farm_panel.append_log("Solicitando parada...")
         self.service.stop_farm()
 
@@ -1156,13 +1466,18 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Sessão: OK")
         self.status_sub.setText("Última criação disparada no Treblo")
         self.create_panel.append_log("Concluído: Generate clicado no Treblo.")
-        QMessageBox.information(
-            self,
-            "Automação OK",
-            "A música foi disparada no Treblo.\nAcompanhe a geração na biblioteca do site.",
+        # Modal adiado: evita reentrância com o worker Playwright / player.
+        QTimer.singleShot(
+            0,
+            lambda: QMessageBox.information(
+                self,
+                "Automação OK",
+                "A música foi disparada no Treblo.\nAcompanhe a geração na biblioteca do site.",
+            ),
         )
 
     def _on_farm_done(self, result: object) -> None:
+        log.info("UI recebeu farm_done")
         self._farm_running = False
         self._busy = False
         self.farm_panel.set_running(False)
@@ -1176,13 +1491,24 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Farm: parado")
         self.status_sub.setText(f"Projeto {project} · {created} gerações")
         self.farm_panel.append_log(f"Finalizado. Projeto={project} | geradas={created}")
-        QMessageBox.information(
-            self,
-            "Farm parado",
-            f"Projeto: {project}\nMúsicas disparadas: {created}",
+        if self._closing:
+            log.info("Farm encerrado durante fechamento (retomada preservada se marcada)")
+            return
+        if self._farm_stop_clears_resume:
+            self._clear_farm_resume()
+        # Modal adiado: o crash anterior era AV em greenlets do Playwright
+        # quando o QMessageBox abria logo após o Stop com o driver ainda vivo.
+        QTimer.singleShot(
+            0,
+            lambda c=created, p=project: QMessageBox.information(
+                self,
+                "Farm parado",
+                f"Projeto: {p}\nMúsicas disparadas: {c}",
+            ),
         )
 
     def _on_failed(self, job_id: int, msg: str) -> None:
+        log.error("Automação falhou job_id=%s msg=%s", job_id, msg)
         was_farm = self._farm_running or job_id == -1
         self._busy = False
         self._farm_running = False
@@ -1197,12 +1523,30 @@ class MainWindow(QMainWindow):
 
         if was_farm:
             self.farm_panel.append_log(f"ERRO: {msg}")
+            # Sessão inválida: não fica em loop de retomada automática.
+            if "Sessão inválida" in str(msg):
+                self._clear_farm_resume()
+                QTimer.singleShot(
+                    0,
+                    lambda: QMessageBox.warning(
+                        self,
+                        "Sessão",
+                        "A sessão do Treblo expirou ou não está logada.\n"
+                        "Entre de novo no Browser embutido e clique em Start.",
+                    ),
+                )
+            elif not self._closing and self._setting_bool("farm_resume_active", False):
+                self._mark_farm_resume(self.farm_panel.get_configuration())
         else:
             self.create_panel.append_log(f"ERRO: {msg}")
 
         self.status_label.setText("Sessão: erro")
         self.status_sub.setText(msg[:90])
-        QMessageBox.critical(self, "Erro na automação", msg)
+        if "Sessão inválida" not in str(msg):
+            QTimer.singleShot(
+                0,
+                lambda m=msg: QMessageBox.critical(self, "Erro na automação", m),
+            )
 
     def reload_history(self) -> None:
         self.history_panel.set_jobs(self.db.list_jobs())

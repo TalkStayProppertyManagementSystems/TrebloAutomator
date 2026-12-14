@@ -17,6 +17,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from treblo_app.app_log import (
+    LOG_LEVEL_HIGH,
+    LOG_LEVEL_LOW,
+    LOG_LEVEL_MEDIUM,
+    log_path,
+)
 from treblo_app.config import AppConfig
 from treblo_app.ui.theme import THEME_OPTIONS, is_discrete
 
@@ -95,6 +101,21 @@ class SettingsDialog(QDialog):
         )
         self.theme_combo.currentIndexChanged.connect(self._preview_density)
         appearance_form.addRow("Aparência:", self.theme_combo)
+
+        self.log_level_combo = QComboBox()
+        for label, value in (
+            ("Baixo (erros e ciclo de vida)", LOG_LEVEL_LOW),
+            ("Médio (eventos principais)", LOG_LEVEL_MEDIUM),
+            ("Alto (diagnóstico completo)", LOG_LEVEL_HIGH),
+        ):
+            self.log_level_combo.addItem(label, value)
+        selected_log = self.log_level_combo.findData(config.log_level)
+        self.log_level_combo.setCurrentIndex(max(0, selected_log))
+        self.log_level_combo.setToolTip(
+            f"Arquivo de log:\n{log_path()}\n"
+            "Em diagnóstico forçado o app pode subir para Alto automaticamente."
+        )
+        appearance_form.addRow("Nível de log:", self.log_level_combo)
         layout.addLayout(appearance_form)
 
         account = QLabel("Conta Treblo")
@@ -142,7 +163,11 @@ class SettingsDialog(QDialog):
         form.addRow("", self.attach_cb)
 
         self.cdp_input = QLineEdit(config.cdp_url)
-        self.cdp_input.setPlaceholderText("http://127.0.0.1:9222")
+        self.cdp_input.setPlaceholderText("http://127.0.0.1:9333")
+        self.cdp_input.setToolTip(
+            "Porta do Chrome externo (attach). "
+            "Não use 9222 — essa porta é do navegador embutido."
+        )
         form.addRow("CDP (Chrome debug):", self.cdp_input)
 
         self.chrome_cb = QCheckBox("Fallback: Google Chrome do sistema")
@@ -188,13 +213,16 @@ class SettingsDialog(QDialog):
 
     def _save(self) -> None:
         self.config.theme = str(self.theme_combo.currentData())
+        self.config.log_level = str(
+            self.log_level_combo.currentData() or LOG_LEVEL_LOW
+        )
         self.config.login_email = self.email_input.text().strip()
         self.config.login_password = self.password_input.text()
         self.config.create_url = self.create_url_input.text().strip() or "https://treblo.com/create"
         if self.profile_input.text().strip():
             self.config.browser_profile_dir = Path(self.profile_input.text().strip())
         self.config.attach_existing_chrome = self.attach_cb.isChecked()
-        self.config.cdp_url = self.cdp_input.text().strip() or "http://127.0.0.1:9222"
+        self.config.cdp_url = self.cdp_input.text().strip() or "http://127.0.0.1:9333"
         self.config.use_system_chrome = self.chrome_cb.isChecked()
         self.config.headless = self.headless_cb.isChecked()
         self.accept()

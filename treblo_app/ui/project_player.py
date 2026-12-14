@@ -3,27 +3,41 @@ from __future__ import annotations
 import json
 import random
 import re
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import QStandardPaths, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QBrush, QColor, QMouseEvent
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
+    QAbstractSlider,
     QComboBox,
+    QDial,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSlider,
+    QStyle,
+    QStyleOptionSlider,
     QVBoxLayout,
     QWidget,
 )
 
+from treblo_app.app_log import get_logger
 from treblo_app.ui.theme import is_discrete, is_monochrome
+
+log = get_logger("treblo.ui.player")
 
 
 SCORES = ("0", "1", "3", "5", "7", "9", "9.3", "9.5", "9.7", "10")
@@ -32,6 +46,102 @@ _SCORE_PREFIX = re.compile(
     re.I,
 )
 _STRAY_PLUS_PREFIX = re.compile(r"^\++\s*")
+_HEARD_SUFFIX = re.compile(r"\s*\(heard\)\s*$", re.I)
+TRACK_SORT_NEWEST = "newest"
+TRACK_SORT_OLDEST = "oldest"
+TRACK_SORT_ALPHA = "alpha"
+TRACK_SORT_DEFAULT = TRACK_SORT_NEWEST
+# Mesma ordem do menu de download do Treblo (web).
+DOWNLOAD_FORMATS = (
+    ("ogg", "OGG"),
+    ("wav", "WAV"),
+    ("mp3", "MP3"),
+    ("flac", "FLAC"),
+    ("m4a", "M4A"),
+)
+
+
+def title_is_heard(title: str) -> bool:
+    return bool(_HEARD_SUFFIX.search(str(title or "")))
+
+
+def next_unheard_index(tracks: list[dict[str, Any]], current_index: int) -> int:
+    """Próximo índice sem (heard); -1 se não houver."""
+    if not tracks:
+        return -1
+    start = current_index + 1 if current_index >= 0 else 0
+    for offset in range(len(tracks)):
+        index = (start + offset) % len(tracks)
+        if not title_is_heard(str(tracks[index].get("title") or "")):
+            return index
+    return -1
+
+
+def should_auto_advance(
+    *,
+    position_ms: int,
+    duration_ms: int,
+    advance_pct: int,
+    already_fired: bool,
+) -> bool:
+    if already_fired or duration_ms <= 0:
+        return False
+    pct = max(5, min(100, int(advance_pct)))
+    threshold = int(duration_ms * (pct / 100.0))
+    return int(position_ms) >= threshold
+
+
+class SeekSlider(QSlider):
+    """Slider que busca posição absoluta no clique (não só no arraste)."""
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.maximum() > self.minimum()
+        ):
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            hit = self.style().hitTestComplexControl(
+                QStyle.ComplexControl.CC_Slider, opt, event.position().toPoint(), self
+            )
+            if hit != QStyle.SubControl.SC_SliderHandle:
+                groove = self.style().subControlRect(
+                    QStyle.ComplexControl.CC_Slider,
+                    opt,
+                    QStyle.SubControl.SC_SliderGroove,
+                    self,
+                )
+                handle = self.style().subControlRect(
+                    QStyle.ComplexControl.CC_Slider,
+                    opt,
+                    QStyle.SubControl.SC_SliderHandle,
+                    self,
+                )
+                if self.orientation() == Qt.Orientation.Horizontal:
+                    half = handle.width() // 2
+                    span = max(1, groove.width() - handle.width())
+                    pos = int(event.position().x() - groove.x() - half)
+                    value = QStyle.sliderValueFromPosition(
+                        self.minimum(),
+                        self.maximum(),
+                        pos,
+                        span,
+                        opt.upsideDown,
+                    )
+                else:
+                    half = handle.height() // 2
+                    span = max(1, groove.height() - handle.height())
+                    pos = int(event.position().y() - groove.y() - half)
+                    value = QStyle.sliderValueFromPosition(
+                        self.minimum(),
+                        self.maximum(),
+                        pos,
+                        span,
+                        opt.upsideDown,
+                    )
+                self.setSliderPosition(value)
+                self.sliderMoved.emit(value)
+        super().mousePressEvent(event)
 
 
 class ProjectPlayer(QFrame):
@@ -55,6 +165,12 @@ class ProjectPlayer(QFrame):
         self._initial_refresh_done = False
         self._expanded_mode = False
         self.preferred_project_id = ""
+        self._resume_track_id = ""
+        self._resume_position_ms = 0
+        self._resume_play = False
+        self._pending_seek_ms = -1
+        self._resume_applied = False
+        self._advance_fired_track_id = ""
 
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(0.85)
@@ -92,6 +208,14 @@ class ProjectPlayer(QFrame):
         self.project_combo.currentIndexChanged.connect(self._on_project_changed)
         root.addWidget(self.project_combo)
 
+        self.track_sort = QComboBox()
+        self.track_sort.addItem("Mais recente primeiro", TRACK_SORT_NEWEST)
+        self.track_sort.addItem("Mais antigo primeiro", TRACK_SORT_OLDEST)
+        self.track_sort.addItem("Ordem alfabética", TRACK_SORT_ALPHA)
+        self.track_sort.setToolTip("Ordem da lista de músicas")
+        self.track_sort.currentIndexChanged.connect(self._on_track_sort_changed)
+        root.addWidget(self.track_sort)
+
         self.track_list = QListWidget()
         self.track_list.setMinimumHeight(72)
         self.track_list.setSizePolicy(
@@ -112,27 +236,39 @@ class ProjectPlayer(QFrame):
         self.prev_button = QPushButton("⏮")
         self.play_button = QPushButton("▶")
         self.next_button = QPushButton("⏭")
+        self.unheard_button = QPushButton("⏭○")
         self.favorite_button = QPushButton("♡")
+        self.trash_button = QPushButton("🗑")
         self._transport_buttons = (
             self.prev_button,
             self.play_button,
             self.next_button,
+            self.unheard_button,
             self.favorite_button,
+            self.trash_button,
         )
         for button in self._transport_buttons:
             button.setFixedSize(34, 30)
         self.prev_button.setToolTip("Música anterior")
         self.play_button.setToolTip("Tocar / pausar")
         self.next_button.setToolTip("Próxima música")
-        self.favorite_button.setToolTip("Like / favoritar no Treblo (coração)")
+        self.unheard_button.setToolTip(
+            "Próxima sem (heard) — pula para a próxima ainda não ouvida"
+        )
+        self.favorite_button.setToolTip("Favoritar / desfavoritar (coração)")
+        self.trash_button.setToolTip("Enviar para a lixeira no Treblo")
         self.prev_button.clicked.connect(self.play_previous)
         self.play_button.clicked.connect(self.toggle_play)
         self.next_button.clicked.connect(self.play_next)
+        self.unheard_button.clicked.connect(self.play_next_unheard)
         self.favorite_button.clicked.connect(self.favorite_selected)
+        self.trash_button.clicked.connect(self.trash_selected)
         transport.addWidget(self.prev_button)
         transport.addWidget(self.play_button)
         transport.addWidget(self.next_button)
+        transport.addWidget(self.unheard_button)
         transport.addWidget(self.favorite_button)
+        transport.addWidget(self.trash_button)
         self.play_mode = QComboBox()
         self.play_mode.addItem("Sequência", "sequence")
         self.play_mode.addItem("Aleatório", "shuffle")
@@ -144,9 +280,11 @@ class ProjectPlayer(QFrame):
         progress = QHBoxLayout()
         self.elapsed_label = QLabel("0:00")
         self.total_label = QLabel("0:00")
-        self.progress_slider = QSlider(Qt.Orientation.Horizontal)
+        self.progress_slider = SeekSlider(Qt.Orientation.Horizontal)
         self.progress_slider.setRange(0, 0)
-        self.progress_slider.sliderMoved.connect(self.player.setPosition)
+        self.progress_slider.sliderMoved.connect(self._seek_to)
+        self.progress_slider.sliderReleased.connect(self._commit_seek)
+        self.progress_slider.actionTriggered.connect(self._on_seek_action)
         self.elapsed_label.setObjectName("MutedText")
         self.total_label.setObjectName("MutedText")
         progress.addWidget(self.elapsed_label)
@@ -154,7 +292,59 @@ class ProjectPlayer(QFrame):
         progress.addWidget(self.total_label)
         root.addLayout(progress)
 
-        self.score_title = QLabel("Nota — renomeia e favorita")
+        knobs = QHBoxLayout()
+        knobs.setSpacing(12)
+
+        volume_col = QVBoxLayout()
+        volume_col.setSpacing(2)
+        volume_col.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.volume_label = QLabel("Volume")
+        self.volume_label.setObjectName("MutedText")
+        self.volume_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.volume_knob = QDial()
+        self.volume_knob.setObjectName("PlayerKnob")
+        self.volume_knob.setRange(0, 100)
+        self.volume_knob.setValue(85)
+        self.volume_knob.setNotchesVisible(True)
+        self.volume_knob.setWrapping(False)
+        self.volume_knob.setFixedSize(72, 72)
+        self.volume_knob.setToolTip("Volume só deste app — gire o knob")
+        self.volume_value = QLabel("85%")
+        self.volume_value.setObjectName("MutedText")
+        self.volume_value.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.volume_knob.valueChanged.connect(self._on_volume_changed)
+        volume_col.addWidget(self.volume_label)
+        volume_col.addWidget(self.volume_knob, 0, Qt.AlignmentFlag.AlignHCenter)
+        volume_col.addWidget(self.volume_value)
+        knobs.addLayout(volume_col, 1)
+
+        advance_col = QVBoxLayout()
+        advance_col.setSpacing(2)
+        advance_col.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.advance_label = QLabel("Pular em")
+        self.advance_label.setObjectName("MutedText")
+        self.advance_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.advance_knob = QDial()
+        self.advance_knob.setObjectName("PlayerKnob")
+        self.advance_knob.setRange(5, 100)
+        self.advance_knob.setValue(50)
+        self.advance_knob.setNotchesVisible(True)
+        self.advance_knob.setWrapping(False)
+        self.advance_knob.setFixedSize(72, 72)
+        self.advance_knob.setToolTip(
+            "Percentual da faixa após o qual avança automaticamente"
+        )
+        self.advance_value = QLabel("50%")
+        self.advance_value.setObjectName("MutedText")
+        self.advance_value.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.advance_knob.valueChanged.connect(self._on_advance_changed)
+        advance_col.addWidget(self.advance_label)
+        advance_col.addWidget(self.advance_knob, 0, Qt.AlignmentFlag.AlignHCenter)
+        advance_col.addWidget(self.advance_value)
+        knobs.addLayout(advance_col, 1)
+        root.addLayout(knobs)
+
+        self.score_title = QLabel("Nota — qualquer nota favorita · 0 = lixeira")
         self.score_title.setObjectName("MutedText")
         root.addWidget(self.score_title)
         scores = QGridLayout()
@@ -165,7 +355,12 @@ class ProjectPlayer(QFrame):
             button = QPushButton(score)
             button.setObjectName("ScoreButton")
             button.setFixedSize(34, 28)
-            button.setToolTip(f"Dar nota {score}, renomear e favoritar")
+            if score == "0":
+                button.setToolTip("Nota 0: pergunta e envia para a lixeira")
+            else:
+                button.setToolTip(
+                    f"Dar nota {score}, renomear com +{score} e favoritar"
+                )
             button.clicked.connect(
                 lambda _checked=False, value=score: self.rate_selected(value)
             )
@@ -196,10 +391,22 @@ class ProjectPlayer(QFrame):
             button.setFixedSize(control, transport_h)
         self.prev_button.setText("<" if discrete else "⏮")
         self.next_button.setText(">" if discrete else "⏭")
+        self.unheard_button.setText("N?" if discrete else "⏭○")
+        self.unheard_button.setToolTip(
+            "Próxima sem (heard) — pula para a próxima ainda não ouvida"
+        )
         favorite = self.favorite_button.text() in {"♥", "❤"}
         self.favorite_button.setText(self._fav_glyph(favorite))
+        self.trash_button.setText("X" if discrete else "🗑")
+        self.trash_button.setToolTip("Enviar música selecionada para a lixeira")
+        self.favorite_button.setToolTip("Favoritar / desfavoritar (coração)")
         playing = self.play_button.text() in {"⏸", "||"}
         self.play_button.setText(self._play_glyph(playing))
+        self.volume_label.setText("Vol" if discrete and not expanded else "Volume")
+        self.advance_label.setText("Pular %" if discrete and not expanded else "Pular em")
+        knob = 56 if discrete and not expanded else (88 if expanded else 72)
+        self.volume_knob.setFixedSize(knob, knob)
+        self.advance_knob.setFixedSize(knob, knob)
         score_w, score_h = (
             (34, 28) if expanded else ((26, 20) if discrete else (34, 28))
         )
@@ -211,20 +418,16 @@ class ProjectPlayer(QFrame):
                 score_value = 0.0
             if score_value <= 0:
                 button.setToolTip(
-                    "Nota 0: remove o prefixo +nota e desfavorita"
-                )
-            elif score_value > 5:
-                button.setToolTip(
-                    f"Nota {button.text()}: prefixa +{button.text()}, favorita e atualiza o site"
+                    "Nota 0: confirma e envia a música para a lixeira"
                 )
             else:
                 button.setToolTip(
-                    f"Nota {button.text()}: prefixa +{button.text()} (favorito só acima de 5)"
+                    f"Nota {button.text()}: prefixa +{button.text()} e favorita"
                 )
         self.score_title.setText(
-            "Nota (0 limpa · >5 like)"
+            "Nota (fav) · 0=lixeira"
             if discrete and not expanded
-            else "Nota — 0 remove +nota · acima de 5 favorita"
+            else "Nota — qualquer nota favorita · 0 = lixeira"
         )
         self.player_title.setText(
             "Player do projeto" if expanded or not discrete else "Player"
@@ -268,7 +471,12 @@ class ProjectPlayer(QFrame):
 
     def refresh_projects(self) -> None:
         self.refresh_button.setEnabled(False)
-        self.now_playing.setText("Atualizando projetos…")
+        playing = self.player.playbackState() in (
+            QMediaPlayer.PlaybackState.PlayingState,
+            QMediaPlayer.PlaybackState.PausedState,
+        )
+        if not playing:
+            self.now_playing.setText("Atualizando projetos…")
         script = """
         (async () => {
           const response = await fetch('/api/v1/projects?pageSize=100');
@@ -293,7 +501,15 @@ class ProjectPlayer(QFrame):
         if not isinstance(result, list):
             self.now_playing.setText(f"Não foi possível listar projetos: {result}")
             return
-        current_id = self.project_combo.currentData()
+        current_id = str(self.project_combo.currentData() or "")
+        was_playing = (
+            self.player.playbackState()
+            in (
+                QMediaPlayer.PlaybackState.PlayingState,
+                QMediaPlayer.PlaybackState.PausedState,
+            )
+        )
+        preserve_track_id = self._current_track_id() if was_playing else ""
         self.project_combo.blockSignals(True)
         self.project_combo.clear()
         for project in result:
@@ -308,10 +524,20 @@ class ProjectPlayer(QFrame):
             selected = self._project_index_from_browser_url()
         self.project_combo.setCurrentIndex(max(0, selected))
         self.project_combo.blockSignals(False)
-        if self.project_combo.count():
-            self._on_project_changed(self.project_combo.currentIndex())
-        else:
+        if not self.project_combo.count():
             self.now_playing.setText("Nenhum projeto encontrado")
+            return
+        new_id = str(self.project_combo.currentData() or "")
+        # Refresh automático (ex.: export de sessão no Start) não pode
+        # interromper a música nem resetar para a 1ª faixa.
+        if new_id and new_id == current_id:
+            self._load_project_tracks(
+                new_id,
+                preserve_playback=True,
+                prefer_track_id=preserve_track_id or self._current_track_id(),
+            )
+        else:
+            self._on_project_changed(self.project_combo.currentIndex())
 
     def _project_index_from_browser_url(self) -> int:
         url = self.browser_panel.view.url().toString()
@@ -331,9 +557,21 @@ class ProjectPlayer(QFrame):
         self.track_list.clear()
         self._set_controls_enabled(False)
         self.now_playing.setText("Carregando músicas…")
+        self._load_project_tracks(project_id, preserve_playback=False)
+
+    def _load_project_tracks(
+        self,
+        project_id: str,
+        *,
+        preserve_playback: bool = False,
+        prefer_track_id: str = "",
+    ) -> None:
         self._tracks_request_seq += 1
         request_seq = self._tracks_request_seq
         self._tracks_request_project_id = project_id
+        keep_id = prefer_track_id or (
+            self._current_track_id() if preserve_playback else ""
+        )
         script = f"""
         (async () => {{
           let cursor = null, tracks = [], guard = 0;
@@ -352,7 +590,10 @@ class ProjectPlayer(QFrame):
                 tracks.push({{
                   id: track.id, title: track.title || 'Sem título',
                   source: track.songPath, favorite: !!track.favorite,
-                  duration: Number(track.duration || 0)
+                  duration: Number(track.duration || 0),
+                  createdAt: track.createdAt || track.created_at
+                    || track.updatedAt || track.updated_at || '',
+                  apiIndex: tracks.length
                 }});
               }}
             }}
@@ -363,8 +604,12 @@ class ProjectPlayer(QFrame):
         """
         self._run_async(
             script,
-            lambda result, seq=request_seq, pid=project_id: self._apply_tracks(
-                result, request_seq=seq, project_id=pid
+            lambda result, seq=request_seq, pid=project_id, keep=keep_id, preserve=preserve_playback: self._apply_tracks(
+                result,
+                request_seq=seq,
+                project_id=pid,
+                preserve_playback=preserve,
+                prefer_track_id=keep,
             ),
         )
 
@@ -374,6 +619,8 @@ class ProjectPlayer(QFrame):
         *,
         request_seq: int | None = None,
         project_id: str | None = None,
+        preserve_playback: bool = False,
+        prefer_track_id: str = "",
     ) -> None:
         # Descarta respostas atrasadas quando o usuário já trocou de projeto.
         if request_seq is not None and request_seq != self._tracks_request_seq:
@@ -383,24 +630,309 @@ class ProjectPlayer(QFrame):
         if expected_project and current_project and expected_project != current_project:
             return
         if not isinstance(result, list):
-            self.now_playing.setText(f"Não foi possível listar músicas: {result}")
+            if not preserve_playback:
+                self.now_playing.setText(
+                    f"Não foi possível listar músicas: {result}"
+                )
             return
         active_project = current_project or expected_project
-        target_url = f"https://treblo.com/editor/{active_project}"
-        if active_project and target_url not in self.browser_panel.view.url().toString():
-            self.browser_panel.view.setUrl(QUrl(target_url))
+        # Não navega o browser no refresh "suave": o Farm pode estar na
+        # página de criação e a música local precisa continuar.
+        if not preserve_playback:
+            target_url = f"https://treblo.com/editor/{active_project}"
+            if (
+                active_project
+                and target_url not in self.browser_panel.view.url().toString()
+            ):
+                self.browser_panel.view.setUrl(QUrl(target_url))
+
+        keep_id = prefer_track_id or (
+            self._current_track_id() if preserve_playback else ""
+        )
+        was_playing = (
+            self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+        was_paused = (
+            self.player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+        )
         self.tracks = [dict(track) for track in result]
+        for index, track in enumerate(self.tracks):
+            if "apiIndex" not in track:
+                track["apiIndex"] = index
+        self._sort_tracks_inplace()
+
+        prefer_row = None if (preserve_playback or keep_id) else 0
+        self._populate_track_list(
+            prefer_row=prefer_row,
+            prefer_track_id=keep_id,
+        )
+        if keep_id:
+            kept = next(
+                (
+                    index
+                    for index, track in enumerate(self.tracks)
+                    if str(track.get("id") or "") == keep_id
+                ),
+                -1,
+            )
+            if kept >= 0:
+                self.current_index = kept
+                self.track_list.setCurrentRow(kept)
+
+        if self.tracks:
+            self._set_controls_enabled(True)
+            if preserve_playback and (was_playing or was_paused) and keep_id:
+                # Mantém o QMediaPlayer intacto; só reaplica o destaque.
+                self._refresh_playing_markers()
+            elif not preserve_playback:
+                self.now_playing.setText(f"{len(self.tracks)} músicas no projeto")
+                self._consume_pending_resume()
+            else:
+                self.now_playing.setText(f"{len(self.tracks)} músicas no projeto")
+                self._consume_pending_resume()
+        else:
+            if not preserve_playback:
+                self.now_playing.setText("Este projeto ainda não tem músicas")
+
+    def _on_track_sort_changed(self, _index: int = 0) -> None:
+        if not self.tracks:
+            return
+        current_id = self._current_track_id()
+        self._sort_tracks_inplace()
+        self._populate_track_list(prefer_track_id=current_id)
+        self._refresh_playing_markers()
+
+    def _current_track_id(self) -> str:
+        if 0 <= self.current_index < len(self.tracks):
+            return str(self.tracks[self.current_index].get("id") or "")
+        item = self.track_list.currentItem()
+        if item is not None:
+            return str(item.data(Qt.ItemDataRole.UserRole) or "")
+        return ""
+
+    def _sort_tracks_inplace(self) -> None:
+        mode = str(self.track_sort.currentData() or TRACK_SORT_DEFAULT)
+        if mode == TRACK_SORT_ALPHA:
+            self.tracks.sort(
+                key=lambda track: (
+                    str(track.get("title") or "").casefold(),
+                    int(track.get("apiIndex") or 0),
+                )
+            )
+        elif mode == TRACK_SORT_OLDEST:
+            self.tracks.sort(key=self._track_time_key)
+        else:
+            self.tracks.sort(key=self._track_time_key, reverse=True)
+
+    @staticmethod
+    def _track_time_key(track: dict[str, Any]) -> tuple[float, int]:
+        api_index = int(track.get("apiIndex") or 0)
+        timestamp = ProjectPlayer._parse_track_timestamp(track.get("createdAt"))
+        if timestamp is None:
+            # Sem data: a API costuma devolver as mais novas primeiro.
+            return (-float(api_index), api_index)
+        return (timestamp, api_index)
+
+    @staticmethod
+    def _parse_track_timestamp(raw: Any) -> float | None:
+        if isinstance(raw, (int, float)):
+            value = float(raw)
+            # Epoch em ms → segundos
+            if value > 1_000_000_000_000:
+                value /= 1000.0
+            return value
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+            if value > 1_000_000_000_000:
+                value /= 1000.0
+            return value
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+
+    def _populate_track_list(
+        self,
+        *,
+        prefer_row: int | None = None,
+        prefer_track_id: str = "",
+    ) -> None:
+        self.track_list.blockSignals(True)
         self.track_list.clear()
         for track in self.tracks:
-            item = QListWidgetItem(self._display_title(track))
+            item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, track["id"])
             self.track_list.addItem(item)
-        if self.tracks:
-            self.track_list.setCurrentRow(0)
-            self.now_playing.setText(f"{len(self.tracks)} músicas no projeto")
-            self._set_controls_enabled(True)
+            self._bind_track_row(item, track)
+
+        selected = -1
+        if prefer_track_id:
+            selected = next(
+                (
+                    index
+                    for index, track in enumerate(self.tracks)
+                    if str(track.get("id") or "") == prefer_track_id
+                ),
+                -1,
+            )
+            if selected >= 0:
+                self.current_index = selected
+        if selected < 0 and prefer_row is not None and self.tracks:
+            selected = max(0, min(prefer_row, len(self.tracks) - 1))
+        if selected >= 0:
+            self.track_list.setCurrentRow(selected)
+        self.track_list.blockSignals(False)
+        if selected >= 0:
+            self._on_track_selected(selected)
+
+    def _bind_track_row(self, item: QListWidgetItem, track: dict[str, Any]) -> None:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(2, 1, 4, 1)
+        layout.setSpacing(4)
+
+        menu_btn = QPushButton("⋯")
+        menu_btn.setObjectName("TrackMenuButton")
+        menu_btn.setFixedSize(22, 22)
+        menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        menu_btn.setToolTip("Download (mesmas opções do Treblo)")
+        menu_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        track_id = str(track.get("id") or "")
+        menu_btn.clicked.connect(
+            lambda _=False, tid=track_id, btn=menu_btn: self._open_track_download_menu(
+                tid, btn
+            )
+        )
+
+        title = QLabel(self._display_title(track))
+        title.setObjectName("TrackRowTitle")
+        title.setWordWrap(False)
+        layout.addWidget(menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(title, 1)
+
+        item.setSizeHint(row.sizeHint())
+        self.track_list.setItemWidget(item, row)
+
+    def _track_row_title(self, item: QListWidgetItem | None) -> QLabel | None:
+        if item is None:
+            return None
+        widget = self.track_list.itemWidget(item)
+        if widget is None:
+            return None
+        label = widget.findChild(QLabel, "TrackRowTitle")
+        return label if isinstance(label, QLabel) else None
+
+    def _set_track_row_text(self, item: QListWidgetItem, text: str) -> None:
+        label = self._track_row_title(item)
+        if label is not None:
+            label.setText(text)
         else:
-            self.now_playing.setText("Este projeto ainda não tem músicas")
+            item.setText(text)
+
+    def _open_track_download_menu(self, track_id: str, anchor: QWidget) -> None:
+        track = next(
+            (t for t in self.tracks if str(t.get("id") or "") == track_id),
+            None,
+        )
+        if track is None:
+            return
+        # Seleciona a faixa do menu sem iniciar playback.
+        try:
+            row = self.tracks.index(track)
+            self.track_list.setCurrentRow(row)
+        except ValueError:
+            pass
+
+        menu = QMenu(self)
+        menu.setTitle("Download")
+        for fmt, label in DOWNLOAD_FORMATS:
+            action = menu.addAction(label)
+            action.triggered.connect(
+                lambda _checked=False, f=fmt, t=track: self.download_track(t, f)
+            )
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def set_resume_target(
+        self,
+        *,
+        track_id: str = "",
+        position_ms: int = 0,
+        resume_play: bool = False,
+    ) -> None:
+        """Agenda retomada da faixa/posição após a lista carregar."""
+        self._resume_track_id = str(track_id or "")
+        self._resume_position_ms = max(0, int(position_ms or 0))
+        self._resume_play = bool(resume_play)
+        self._resume_applied = False
+        log.info(
+            "resume_target track=%s pos=%sms play=%s",
+            self._resume_track_id,
+            self._resume_position_ms,
+            self._resume_play,
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        """Estado atual do player para persistência."""
+        track_id = ""
+        if 0 <= self.current_index < len(self.tracks):
+            track_id = str(self.tracks[self.current_index].get("id") or "")
+        elif self.track_list.currentRow() >= 0:
+            item = self.track_list.currentItem()
+            if item is not None:
+                track_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        playing = (
+            self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+        return {
+            "project_id": str(
+                self.project_combo.currentData()
+                or self.preferred_project_id
+                or ""
+            ),
+            "track_id": track_id,
+            "position_ms": int(self.player.position() or 0),
+            "was_playing": playing,
+            "play_mode": str(self.play_mode.currentData() or "sequence"),
+            "list_order": str(
+                self.track_sort.currentData() or TRACK_SORT_DEFAULT
+            ),
+            "volume_pct": int(self.volume_knob.value()),
+            "advance_pct": int(self.advance_knob.value()),
+        }
+
+    def _consume_pending_resume(self) -> None:
+        if self._resume_applied or not self._resume_track_id or not self.tracks:
+            return
+        target = self._resume_track_id
+        index = next(
+            (
+                i
+                for i, track in enumerate(self.tracks)
+                if str(track.get("id") or "") == target
+            ),
+            -1,
+        )
+        if index < 0:
+            log.warning("Faixa de retomada não encontrada: %s", target)
+            self._resume_applied = True
+            return
+        self._resume_applied = True
+        log.warning(
+            "Retomando faixa index=%s pos=%sms play=%s",
+            index,
+            self._resume_position_ms,
+            self._resume_play,
+        )
+        self._play_index(
+            index,
+            position_ms=self._resume_position_ms,
+            autoplay=self._resume_play,
+        )
 
     def _fav_glyph(self, favorite: bool) -> str:
         # Sempre coração — o "+" conflita com o prefixo de nota (+5, +9.3…).
@@ -471,14 +1003,19 @@ class ProjectPlayer(QFrame):
             if item is None or index >= len(self.tracks):
                 continue
             base = self._display_title(self.tracks[index])
+            title = self._track_row_title(item)
             if index == self.current_index and active:
-                item.setText(self._playing_marker(playing) + base)
+                self._set_track_row_text(item, self._playing_marker(playing) + base)
                 item.setBackground(QBrush(bg))
                 item.setForeground(QBrush(fg))
+                if title is not None:
+                    title.setStyleSheet(f"color: {fg.name()}; font-weight: 600;")
             else:
-                item.setText(base)
+                self._set_track_row_text(item, base)
                 item.setData(Qt.ItemDataRole.BackgroundRole, None)
                 item.setData(Qt.ItemDataRole.ForegroundRole, None)
+                if title is not None:
+                    title.setStyleSheet("")
 
         if 0 <= self.current_index < len(self.tracks) and active:
             title = str(self.tracks[self.current_index].get("title") or "")
@@ -594,14 +1131,33 @@ class ProjectPlayer(QFrame):
             row = 0
         self._play_index(row)
 
-    def _play_index(self, index: int) -> None:
+    def _play_index(
+        self,
+        index: int,
+        *,
+        position_ms: int = 0,
+        autoplay: bool = True,
+    ) -> None:
         if not (0 <= index < len(self.tracks)):
             return
         self.current_index = index
         self.track_list.setCurrentRow(index)
         track = self.tracks[index]
+        self._advance_fired_track_id = ""
+        log.info(
+            "play_index=%s title=%r seek=%sms autoplay=%s",
+            index,
+            track.get("title"),
+            position_ms,
+            autoplay,
+        )
+        self._pending_seek_ms = max(0, int(position_ms or 0))
         self.player.setSource(QUrl(str(track["source"])))
-        self.player.play()
+        if autoplay:
+            self.player.play()
+        else:
+            # Carrega a mídia e posiciona sem iniciar o áudio.
+            self.player.pause()
         self.favorite_button.setText(self._fav_glyph(bool(track.get("favorite"))))
         self._refresh_playing_markers()
 
@@ -632,6 +1188,42 @@ class ProjectPlayer(QFrame):
             index = (self.current_index + 1) % len(self.tracks)
         self._play_index(index)
 
+    def play_next_unheard(self) -> None:
+        """Pula para a próxima faixa cujo título ainda não termina com (heard)."""
+        if not self.tracks:
+            return
+        index = next_unheard_index(self.tracks, self.current_index)
+        if index < 0:
+            self.now_playing.setText("Nenhuma música sem (heard)")
+            return
+        log.info("play_next_unheard index=%s title=%r", index, self.tracks[index].get("title"))
+        self._play_index(index)
+
+    def set_volume_pct(self, pct: int) -> None:
+        value = max(0, min(100, int(pct)))
+        self.volume_knob.blockSignals(True)
+        self.volume_knob.setValue(value)
+        self.volume_knob.blockSignals(False)
+        self._apply_volume(value)
+
+    def set_advance_pct(self, pct: int) -> None:
+        value = max(5, min(100, int(pct)))
+        self.advance_knob.blockSignals(True)
+        self.advance_knob.setValue(value)
+        self.advance_knob.blockSignals(False)
+        self.advance_value.setText(f"{value}%")
+
+    def _on_volume_changed(self, value: int) -> None:
+        self._apply_volume(int(value))
+
+    def _apply_volume(self, pct: int) -> None:
+        pct = max(0, min(100, int(pct)))
+        self.audio_output.setVolume(pct / 100.0)
+        self.volume_value.setText(f"{pct}%")
+
+    def _on_advance_changed(self, value: int) -> None:
+        self.advance_value.setText(f"{int(value)}%")
+
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             self.play_next()
@@ -644,19 +1236,66 @@ class ProjectPlayer(QFrame):
     def _on_duration(self, duration: int) -> None:
         self.progress_slider.setRange(0, max(0, duration))
         self.total_label.setText(self._format_time(duration))
+        if self._pending_seek_ms >= 0 and duration > 0:
+            seek = min(self._pending_seek_ms, max(0, duration - 400))
+            self._pending_seek_ms = -1
+            self.player.setPosition(seek)
+            self.progress_slider.setValue(seek)
+            self.elapsed_label.setText(self._format_time(seek))
+            log.debug("seek aplicado=%sms / duration=%sms", seek, duration)
 
     def _on_position(self, position: int) -> None:
         if not self.progress_slider.isSliderDown():
             self.progress_slider.setValue(position)
         self.elapsed_label.setText(self._format_time(position))
-        if position >= 10_000 and 0 <= self.current_index < len(self.tracks):
-            track = self.tracks[self.current_index]
-            track_id = str(track["id"])
-            if track_id not in self._heard_marked and not str(
-                track.get("title") or ""
-            ).rstrip().endswith("(heard)"):
+        if not (0 <= self.current_index < len(self.tracks)):
+            return
+        track = self.tracks[self.current_index]
+        track_id = str(track["id"])
+        if position >= 10_000:
+            if track_id not in self._heard_marked and not title_is_heard(
+                str(track.get("title") or "")
+            ):
                 self._heard_marked.add(track_id)
                 self._rename_track(track, self._with_heard(str(track["title"])))
+        duration = int(self.player.duration() or 0)
+        advance_pct = int(self.advance_knob.value())
+        if should_auto_advance(
+            position_ms=position,
+            duration_ms=duration,
+            advance_pct=advance_pct,
+            already_fired=self._advance_fired_track_id == track_id,
+        ):
+            self._advance_fired_track_id = track_id
+            log.info(
+                "auto-advance %s%% track=%s pos=%s/%s",
+                advance_pct,
+                track_id,
+                position,
+                duration,
+            )
+            # Evita reentrância no mesmo tick do QMediaPlayer.
+            QTimer.singleShot(0, self.play_next)
+
+    def _seek_to(self, position: int) -> None:
+        self.player.setPosition(max(0, int(position)))
+        self.elapsed_label.setText(self._format_time(position))
+
+    def _commit_seek(self) -> None:
+        self._seek_to(self.progress_slider.value())
+
+    def _on_seek_action(self, action: int) -> None:
+        # Clique na trilha / PageUp-Down atualizam o valor sem sliderMoved.
+        if action in (
+            QAbstractSlider.SliderAction.SliderMove,
+            QAbstractSlider.SliderAction.SliderPageStepAdd,
+            QAbstractSlider.SliderAction.SliderPageStepSub,
+            QAbstractSlider.SliderAction.SliderSingleStepAdd,
+            QAbstractSlider.SliderAction.SliderSingleStepSub,
+            QAbstractSlider.SliderAction.SliderToMinimum,
+            QAbstractSlider.SliderAction.SliderToMaximum,
+        ):
+            QTimer.singleShot(0, self._commit_seek)
 
     @staticmethod
     def _format_time(milliseconds: int) -> str:
@@ -665,7 +1304,7 @@ class ProjectPlayer(QFrame):
 
     @staticmethod
     def _with_heard(title: str) -> str:
-        clean = re.sub(r"\s*\(heard\)\s*$", "", title, flags=re.I).strip()
+        clean = _HEARD_SUFFIX.sub("", title).strip()
         return f"{clean} (heard)"
 
     def favorite_selected(self) -> None:
@@ -673,21 +1312,63 @@ class ProjectPlayer(QFrame):
         if not track:
             return
         desired = not bool(track.get("favorite"))
+        log.info(
+            "favorite_selected track_id=%s desired=%s",
+            track.get("id"),
+            desired,
+        )
         self._set_favorite(track, desired)
+
+    def trash_selected(self) -> None:
+        track = self._selected_track()
+        if not track:
+            return
+        title = str(track.get("title") or "esta música")
+        answer = QMessageBox.question(
+            self,
+            "Lixeira",
+            f"Enviar para a lixeira?\n\n{title}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._trash_track(track)
 
     def rate_selected(self, score: str) -> None:
         track = self._selected_track()
         if not track:
             return
+        score_value = self._score_value(score)
+        # Nota 0 = lixeira, com confirmação.
+        if score_value <= 0:
+            title = str(track.get("title") or "esta música")
+            answer = QMessageBox.question(
+                self,
+                "Nota 0 → lixeira",
+                f"Nota 0 envia a música para a lixeira.\n\n"
+                f"Confirmar?\n\n{title}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            log.warning("rate_selected 0 → trash track_id=%s", track.get("id"))
+            self._trash_track(track)
+            return
+
         old_title = str(track.get("title") or "")
         new_title = self._title_with_score(old_title, score)
+        log.info(
+            "rate_selected score=%s track_id=%s old=%r new=%r",
+            score,
+            track.get("id"),
+            old_title,
+            new_title,
+        )
         self._rename_track(track, new_title, old_title=old_title)
-        score_value = self._score_value(score)
-        # 0: limpa +nota e desfavorita. Acima de 5: favorita automaticamente.
-        if score_value <= 0:
-            if track.get("favorite"):
-                self._set_favorite(track, False)
-        elif score_value > 5 and not track.get("favorite"):
+        # Qualquer nota > 0 favorita automaticamente.
+        if not track.get("favorite"):
             self._set_favorite(track, True)
 
     def _selected_track(self) -> dict[str, Any] | None:
@@ -748,10 +1429,75 @@ class ProjectPlayer(QFrame):
                 if self._selected_track() is track:
                     self.favorite_button.setText(self._fav_glyph(desired))
                 self._sync_site_track_meta(track, old_title=old_title)
+                self.now_playing.setText(
+                    f"{'♥ Favoritada' if desired else '♡ Desfavoritada'}: "
+                    f"{track.get('title') or ''}"
+                )
             else:
+                status = (
+                    result.get("status")
+                    if isinstance(result, dict)
+                    else "?"
+                )
+                log.error("favorite falhou status=%s result=%r", status, result)
                 self.now_playing.setText("Falha ao atualizar favorito no Treblo")
 
         self._run_async(script, applied)
+
+    def _trash_track(self, track: dict[str, Any]) -> None:
+        track_id = str(track.get("id") or "")
+        if not track_id:
+            return
+        title = str(track.get("title") or "")
+        payload = json.dumps({"trackIds": [track_id]})
+        script = f"""
+        fetch('/api/v1/tracks/trash', {{
+          method: 'POST',
+          headers: {{'content-type': 'application/json'}},
+          body: {json.dumps(payload)}
+        }}).then(async response => ({{
+          ok: response.ok, status: response.status,
+          body: await response.text()
+        }}))
+        """
+
+        def applied(result: Any) -> None:
+            if isinstance(result, dict) and result.get("ok"):
+                log.warning("track enviada à lixeira id=%s title=%r", track_id, title)
+                self._remove_track_locally(track)
+                self.now_playing.setText(f"Lixeira: {title or track_id}")
+            else:
+                status = (
+                    result.get("status")
+                    if isinstance(result, dict)
+                    else "?"
+                )
+                log.error("trash falhou status=%s result=%r", status, result)
+                self.now_playing.setText("Falha ao enviar para a lixeira")
+
+        self._run_async(script, applied)
+
+    def _remove_track_locally(self, track: dict[str, Any]) -> None:
+        try:
+            index = self.tracks.index(track)
+        except ValueError:
+            return
+        was_current = index == self.current_index
+        del self.tracks[index]
+        self.track_list.takeItem(index)
+        if was_current:
+            self.player.stop()
+            self.current_index = -1
+            self.favorite_button.setText(self._fav_glyph(False))
+            if self.tracks:
+                next_index = min(index, len(self.tracks) - 1)
+                self._play_index(next_index, autoplay=False)
+            else:
+                self.now_playing.setText("Nenhuma música restante neste projeto")
+                self._set_controls_enabled(False)
+        elif self.current_index > index:
+            self.current_index -= 1
+        self._refresh_playing_markers()
 
     def _sync_site_track_meta(
         self,
@@ -866,9 +1612,113 @@ class ProjectPlayer(QFrame):
             return
         item = self.track_list.item(index)
         if item:
-            item.setText(self._display_title(track))
+            self._set_track_row_text(item, self._display_title(track))
             if index == self.current_index:
                 self._refresh_playing_markers()
+
+    def download_track(self, track: dict[str, Any], format_id: str) -> None:
+        """Baixa a faixa no formato do menu Treblo (OGG/WAV/MP3/FLAC/M4A)."""
+        track_id = str(track.get("id") or "")
+        title = str(track.get("title") or "musica").strip() or "musica"
+        fmt = str(format_id or "ogg").lower().strip()
+        if not track_id:
+            return
+        jar = getattr(self.browser_panel, "cookie_jar", None)
+        token = ""
+        if jar is not None and hasattr(jar, "access_token"):
+            token = str(jar.access_token() or "")
+        if not token:
+            self.now_playing.setText(
+                "Faça login no Browser para baixar (sessão Treblo necessária)"
+            )
+            return
+
+        safe_title = re.sub(r'[<>:"/\\|?*]+', "_", title).strip(" .") or "musica"
+        default_dir = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation
+        ) or str(Path.home() / "Downloads")
+        default_path = str(Path(default_dir) / f"{safe_title}.{fmt}")
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Salvar {fmt.upper()}",
+            default_path,
+            f"{fmt.upper()} (*.{fmt});;Todos (*.*)",
+        )
+        if not save_path:
+            return
+
+        self.now_playing.setText(f"Preparando download {fmt.upper()}…")
+        token_js = json.dumps(token)
+        track_js = json.dumps(track_id)
+        fmt_js = json.dumps(fmt)
+        script = f"""
+        (async () => {{
+          const response = await fetch(
+            'https://p.treblo.com/process/download_audio',
+            {{
+              method: 'POST',
+              headers: {{
+                'content-type': 'application/json',
+                'Authorization': 'Bearer ' + {token_js}
+              }},
+              body: JSON.stringify({{
+                track_id: {track_js},
+                format: {fmt_js}
+              }})
+            }}
+          );
+          const text = await response.text();
+          let payload = null;
+          try {{ payload = JSON.parse(text); }} catch (_) {{}}
+          if (!response.ok) {{
+            const detail = (payload && (payload.detail || payload.error || payload.message))
+              || text.slice(0, 180)
+              || ('HTTP ' + response.status);
+            throw new Error(String(detail));
+          }}
+          const audioUrl = payload && (payload.audio_url || payload.audioUrl || payload.url);
+          if (!audioUrl) throw new Error('Resposta sem audio_url');
+          return {{ audio_url: audioUrl, format: {fmt_js} }};
+        }})()
+        """
+
+        def applied(result: Any) -> None:
+            if not isinstance(result, dict) or not result.get("audio_url"):
+                self.now_playing.setText(
+                    f"Falha no download {fmt.upper()}: {result}"
+                )
+                return
+            url = str(result["audio_url"])
+            self.now_playing.setText(f"Baixando {fmt.upper()}…")
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "TrebloAutomator/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = resp.read()
+                Path(save_path).write_bytes(data)
+                self.now_playing.setText(
+                    f"Download {fmt.upper()} salvo: {Path(save_path).name}"
+                )
+                log.warning(
+                    "download ok track=%s format=%s bytes=%s path=%s",
+                    track_id,
+                    fmt,
+                    len(data),
+                    save_path,
+                )
+            except urllib.error.HTTPError as exc:
+                self.now_playing.setText(
+                    f"Falha ao salvar {fmt.upper()}: HTTP {exc.code}"
+                )
+                log.exception("download HTTPError")
+            except Exception as exc:
+                self.now_playing.setText(f"Falha ao salvar {fmt.upper()}: {exc}")
+                log.exception("download falhou")
+
+        # Conversão WAV/FLAC pode demorar; dá mais tempo que o poll padrão.
+        self._run_async(script, applied, timeout_ticks=240)
 
     def _run_async(
         self, expression: str, callback: Callable[[Any], None], timeout_ticks: int = 60
@@ -932,9 +1782,14 @@ class ProjectPlayer(QFrame):
             self.prev_button,
             self.play_button,
             self.next_button,
+            self.unheard_button,
             self.favorite_button,
+            self.trash_button,
             self.play_mode,
             self.progress_slider,
+            self.volume_knob,
+            self.advance_knob,
+            *self._score_buttons,
         ):
             widget.setEnabled(enabled)
 
@@ -942,4 +1797,5 @@ class ProjectPlayer(QFrame):
         self, _error: QMediaPlayer.Error, error_string: str
     ) -> None:
         if error_string:
+            log.error("QMediaPlayer error=%s", error_string)
             self.now_playing.setText(f"Erro ao tocar: {error_string}")

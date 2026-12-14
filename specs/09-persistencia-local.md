@@ -28,3 +28,9 @@ Pastas locais de perfil WebEngine e Playwright. Contêm estado de browser e **n�
 ## Conta opcional na sidebar
 
 Campos opcionais de conta existem apenas para conveniência local do usuário. Não são enviados a repositórios nem inclusos nesta especificação com exemplos de valores.
+
+## Logs de diagnóstico
+
+Arquivo rotativo em `%LOCALAPPDATA%\TrebloAutomator\logs\treblo-automator.log`.
+
+Níveis: `baixo` (default), `medio`, `alto`. Em modo de diagnóstico forçado o app sobe para `alto`. Logs não devem ser versionados.

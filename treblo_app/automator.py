@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -26,7 +27,9 @@ FARM_STYLE_TAGS = ["samba", "mpb", "Arlindo Cruz"]
 FARM_FREEFORM_TAGS = {"arlindo cruz"}  # aceitar com vírgula, sem escolher no dropdown
 FARM_CLICKS_PER_MINUTE = 3
 FARM_INTERVAL_SECONDS = 60.0 / FARM_CLICKS_PER_MINUTE  # 20s
-DEFAULT_CDP_URL = "http://127.0.0.1:9222"
+# Porta do Chrome externo (attach). NÃO usar a mesma do Qt WebEngine (9222).
+DEFAULT_CDP_URL = "http://127.0.0.1:9333"
+EMBEDDED_CDP_URL = "http://127.0.0.1:9222"
 
 
 class TrebloAutomatorError(Exception):
@@ -43,11 +46,33 @@ def _cdp_port(cdp_url: str) -> int:
         return 9222
 
 
-def _cdp_ready(cdp_url: str, timeout_s: float = 0.6) -> bool:
+def _embedded_cdp_url() -> str:
+    port = str(os.environ.get("QTWEBENGINE_REMOTE_DEBUGGING") or "9222").strip() or "9222"
+    return f"http://127.0.0.1:{port}"
+
+
+def _cdp_version(cdp_url: str, timeout_s: float = 0.6) -> dict:
     try:
-        with urllib.request.urlopen(f"{cdp_url.rstrip('/')}/json/version", timeout=timeout_s) as resp:
-            return 200 <= getattr(resp, "status", 200) < 300
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        with urllib.request.urlopen(
+            f"{cdp_url.rstrip('/')}/json/version", timeout=timeout_s
+        ) as resp:
+            if not (200 <= getattr(resp, "status", 200) < 300):
+                return {}
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+            return data if isinstance(data, dict) else {}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError):
+        return {}
+
+
+def _cdp_ready(cdp_url: str, timeout_s: float = 0.6) -> bool:
+    return bool(_cdp_version(cdp_url, timeout_s=timeout_s))
+
+
+def _cdp_is_embedded_webengine(cdp_url: str) -> bool:
+    """True se a URL CDP é a do Qt WebEngine embutido (Playwright AV ao conectar)."""
+    try:
+        return _cdp_port(cdp_url) == _cdp_port(_embedded_cdp_url())
+    except Exception:
         return False
 
 
@@ -175,32 +200,74 @@ class TrebloAutomator:
         self._farm_stop = threading.Event()
 
     def set_storage_state_path(self, path: Path | str | None) -> None:
-        self.storage_state_path = Path(path) if path else None
-        # Força reabrir contexto na próxima automação com cookies novos
-        if self._context is not None and not self._attached:
+        new_path = Path(path) if path else None
+        old = str(self.storage_state_path) if self.storage_state_path else ""
+        new = str(new_path) if new_path else ""
+        self.storage_state_path = new_path
+        if old == new:
+            return
+        # Path mudou → reabre contexto na próxima automação com cookies novos.
+        self._close_launch_browser()
+
+    def reload_storage_state(self, path: Path | str | None = None) -> None:
+        """Atualiza o arquivo de sessão e força reabrir o Chrome no próximo start."""
+        if path is not None:
+            self.storage_state_path = Path(path) if path else None
+        self._close_launch_browser()
+
+    def _close_launch_browser(self) -> None:
+        """Fecha browser/contexto lançados, mantendo o driver Playwright vivo."""
+        if self._attached:
+            self._context = None
+            self._browser = None
+            self._attached = False
+            return
+        if self._context is not None:
             try:
                 self._context.close()
             except Exception:
                 pass
             self._context = None
-            if self._browser is not None:
-                try:
-                    self._browser.close()
-                except Exception:
-                    pass
-                self._browser = None
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+
+    def reset_browser(self) -> None:
+        """Encerra browser + driver. Próximo start() sobe Playwright limpo."""
+        self.request_farm_stop()
+        self._close_launch_browser()
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
 
     def start(self, progress: ProgressCb | None = None) -> None:
         if self._context is not None:
             return
         log = progress or (lambda _m: None)
-        self._pw = sync_playwright().start()
+        # Nunca chamar sync_playwright().start() duas vezes sem stop() —
+        # isso causa access violation em greenlets no Windows.
+        if self._pw is None:
+            self._pw = sync_playwright().start()
 
         if self.attach_existing:
-            if _cdp_ready(self.cdp_url) and self.storage_state_path is not None:
+            embedded = _embedded_cdp_url()
+            # Preferir exportar do WebEngine embutido; Chrome externo fica em outra porta.
+            if _cdp_ready(embedded) and self.storage_state_path is not None:
                 log("Copiando sessão autenticada do Browser embutido…")
-                export_cdp_storage_state(self.cdp_url, self.storage_state_path)
+                export_cdp_storage_state(embedded, self.storage_state_path)
                 log("Sessão embutida copiada para o Chrome de automação.")
+            elif _cdp_is_embedded_webengine(self.cdp_url):
+                raise TrebloAutomatorError(
+                    "CDP configurado na porta do navegador embutido. "
+                    "Use outra porta para o Chrome externo (ex.: 9333) "
+                    "ou desmarque “Anexar via CDP”."
+                )
             else:
                 self._attach_to_chrome(log)
                 return
@@ -294,6 +361,12 @@ class TrebloAutomator:
 
     def _connect_cdp(self) -> None:
         assert self._pw is not None
+        if _cdp_is_embedded_webengine(self.cdp_url):
+            raise TrebloAutomatorError(
+                "A porta CDP aponta para o navegador embutido (Qt WebEngine). "
+                "Conectar o Playwright nele derruba o app. "
+                "Desmarque “Anexar via CDP” ou use a porta 9333 no Chrome externo."
+            )
         browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
         self._browser = browser
         if browser.contexts:
@@ -652,6 +725,11 @@ class TrebloAutomator:
             self._wait_or_stop(remaining)
 
         log(f"Farm parado. Total gerado nesta sessão: {created}. Projeto: {project_name}")
+        # Fecha Chrome/contexto ainda no greenlet do farm — evita AV ao idle do Qt.
+        try:
+            self._close_launch_browser()
+        except Exception as close_exc:
+            log(f"Aviso ao fechar browser pós-farm: {close_exc}")
         return {
             "ok": True,
             "project": project_name,

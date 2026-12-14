@@ -28,7 +28,32 @@ QMainWindow { background-color: #0e1015; }
 
 #Sidebar {
     background-color: #141720;
-    border-right: 1px solid #232838;
+    border-right: none;
+}
+
+QSplitter#MainSplitter::handle:horizontal {
+    background-color: #232838;
+    width: 5px;
+    margin: 0;
+}
+
+QSplitter#MainSplitter::handle:horizontal:hover {
+    background-color: #7dffa8;
+}
+
+QPushButton#TrackMenuButton {
+    background-color: transparent;
+    color: #aeb8cc;
+    border: none;
+    border-radius: 4px;
+    padding: 0;
+    font-size: 14px;
+    font-weight: 700;
+}
+
+QPushButton#TrackMenuButton:hover {
+    background-color: #263047;
+    color: #7dffa8;
 }
 
 QPushButton#SidebarToggle {
@@ -213,6 +238,12 @@ QSlider::handle:horizontal {
     margin: -4px 0;
     background: #ffffff;
     border-radius: 6px;
+}
+
+QDial#PlayerKnob {
+    background-color: transparent;
+    min-width: 64px;
+    min-height: 64px;
 }
 
 QGroupBox {

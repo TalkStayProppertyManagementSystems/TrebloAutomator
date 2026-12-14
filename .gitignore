@@ -15,8 +15,8 @@ dist/
 .mypy_cache/
 .ruff_cache/
 
-# Dados locais do Treblo Automator
-data/
+# Dados locais do Treblo Automator (só na raiz do repo)
+/data/
 *.db
 *.db-journal
 *.sqlite
@@ -25,6 +25,8 @@ treblo_storage_state.json
 storage_state*.json
 browser_profile/
 webengine_profile/
+logs/
+**/treblo-automator*.log
 
 # Credenciais, chaves e configurações privadas
 .env
@@ -45,3 +47,14 @@ secrets*
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Android
+android/.gradle/
+android/**/build/
+android/local.properties
+android/.cxx/
+android/captures/
+*.apk
+*.aab
+*.ap_
+*.dex

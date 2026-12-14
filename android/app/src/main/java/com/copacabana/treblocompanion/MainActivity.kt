@@ -1,0 +1,100 @@
+package com.copacabana.treblocompanion
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.webkit.CookieManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import com.copacabana.treblocompanion.ui.LoginWebView
+import com.copacabana.treblocompanion.ui.PlayerScreen
+import com.copacabana.treblocompanion.ui.TrebloTheme
+
+class MainActivity : ComponentActivity() {
+    private val viewModel: PlayerViewModel by viewModels()
+
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        CookieManager.getInstance().setAcceptCookie(true)
+        maybeRequestNotificationPermission()
+
+        setContent {
+            TrebloTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    val state by viewModel.state.collectAsState()
+                    when {
+                        state.checkingSession && !state.showLogin -> {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                        state.showLogin || !state.loggedIn -> {
+                            LoginWebView(
+                                onSessionReady = viewModel::onLoginCompleted,
+                                onCancel = if (state.loggedIn) {
+                                    { viewModel.onLoginCompleted() }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                        else -> {
+                            PlayerScreen(
+                                state = state,
+                                onRefresh = viewModel::refreshProjects,
+                                onOpenLogin = viewModel::openLogin,
+                                onSelectProject = viewModel::selectProject,
+                                onSort = viewModel::setSort,
+                                onPlayMode = viewModel::setPlayMode,
+                                onSelectTrack = viewModel::selectTrack,
+                                onPlayTrack = viewModel::playTrack,
+                                onTogglePlay = viewModel::togglePlay,
+                                onUnheardOnly = viewModel::setUnheardOnly,
+                                onPrev = viewModel::playPrevious,
+                                onNext = viewModel::playNext,
+                                onSeek = viewModel::seek,
+                                onVolume = viewModel::setVolumePct,
+                                onAdvance = viewModel::setAdvancePct,
+                                onFavorite = viewModel::toggleFavorite,
+                                onRate = viewModel::rate,
+                                onConfirmTrash = viewModel::confirmTrash,
+                                onDismissTrash = viewModel::dismissTrash,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+}

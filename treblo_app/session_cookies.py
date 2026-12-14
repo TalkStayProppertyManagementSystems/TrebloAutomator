@@ -1,11 +1,36 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
 
-from PySide6.QtCore import QDateTime, QObject, QUrl, Signal
+from PySide6.QtCore import QByteArray, QDateTime, QObject, QUrl, Signal
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import QWebEngineCookieStore, QWebEngineProfile
+
+from treblo_app.app_log import get_logger
+
+log = get_logger("treblo.session")
+
+
+def _cookie_text(value: Any) -> str:
+    """Normaliza QByteArray/bytes/str vindos do Qt (PySide pode devolver str)."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, QByteArray):
+        raw = bytes(value)
+        return raw.decode("utf-8", "ignore")
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "ignore")
+    try:
+        raw = bytes(value)
+        return raw.decode("utf-8", "ignore")
+    except (TypeError, ValueError):
+        return str(value)
 
 
 class SessionCookieJar(QObject):
@@ -23,18 +48,24 @@ class SessionCookieJar(QObject):
 
     def _key(self, cookie: QNetworkCookie) -> tuple[str, str, str]:
         return (
-            bytes(cookie.domain()).decode("utf-8", "ignore"),
-            bytes(cookie.path()).decode("utf-8", "ignore") or "/",
-            bytes(cookie.name()).decode("utf-8", "ignore"),
+            _cookie_text(cookie.domain()),
+            _cookie_text(cookie.path()) or "/",
+            _cookie_text(cookie.name()),
         )
 
     def _on_added(self, cookie: QNetworkCookie) -> None:
-        self._cookies[self._key(cookie)] = QNetworkCookie(cookie)
-        self.changed.emit()
+        try:
+            self._cookies[self._key(cookie)] = QNetworkCookie(cookie)
+            self.changed.emit()
+        except Exception:
+            log.exception("cookieAdded falhou")
 
     def _on_removed(self, cookie: QNetworkCookie) -> None:
-        self._cookies.pop(self._key(cookie), None)
-        self.changed.emit()
+        try:
+            self._cookies.pop(self._key(cookie), None)
+            self.changed.emit()
+        except Exception:
+            log.exception("cookieRemoved falhou")
 
     def clear(self) -> None:
         self._cookies.clear()
@@ -43,8 +74,13 @@ class SessionCookieJar(QObject):
     def count(self) -> int:
         return len(self._cookies)
 
-    def has_treblo_session(self) -> bool:
-        """Detecta cookie de autenticação Clerk/Treblo."""
+    @staticmethod
+    def _is_auth_cookie(cookie: QNetworkCookie) -> bool:
+        domain = _cookie_text(cookie.domain()).lower()
+        name = _cookie_text(cookie.name()).lower()
+        value = _cookie_text(cookie.value())
+        if not value:
+            return False
         auth_names = (
             "__session",
             "__client",
@@ -55,33 +91,70 @@ class SessionCookieJar(QObject):
             "sb-refresh",
             "sb-db-auth-token",
             "auth-token",
+            "refresh",
         )
+        relevant = any(
+            token in domain
+            for token in ("treblo", "clerk", "accounts.dev", "clerk.accounts", "supabase")
+        ) or name.startswith("__session") or name.startswith("__client")
+        if not relevant:
+            return False
+        return (
+            any(token in name for token in auth_names)
+            or name == "session"
+            or name.startswith("__session")
+            or name.startswith("__client")
+        )
+
+    def has_treblo_session(self) -> bool:
+        """Detecta cookie de autenticação Clerk/Treblo."""
+        return any(self._is_auth_cookie(cookie) for cookie in self._cookies.values())
+
+    def access_token(self) -> str:
+        """JWT Supabase (`sb-db-auth-token`) para APIs em p.treblo.com."""
         for cookie in self._cookies.values():
-            domain = bytes(cookie.domain()).decode("utf-8", "ignore").lower()
-            name = bytes(cookie.name()).decode("utf-8", "ignore").lower()
-            value = bytes(cookie.value())
-            if not value:
+            if _cookie_text(cookie.name()) != "sb-db-auth-token":
                 continue
-            relevant = any(
-                token in domain
-                for token in ("treblo", "clerk", "accounts.dev", "clerk.accounts")
-            ) or name.startswith("__session") or name.startswith("__client")
-            if not relevant:
+            raw = unquote(_cookie_text(cookie.value())).strip()
+            if not raw:
                 continue
-            if any(token in name for token in auth_names) or name == "session":
-                return True
-            # Sessão Clerk costuma ser __session / __client_*
-            if name.startswith("__session") or name.startswith("__client"):
-                return True
-        return False
+            payload = raw
+            if payload.startswith("base64-"):
+                try:
+                    payload = base64.b64decode(payload[len("base64-") :]).decode(
+                        "utf-8", "ignore"
+                    )
+                except Exception:
+                    continue
+            try:
+                data = json.loads(payload)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            token = (
+                data.get("access_token")
+                or (data.get("currentSession") or {}).get("access_token")
+                or data.get("accessToken")
+            )
+            if isinstance(token, str) and token.strip():
+                return token.strip()
+        return ""
+
+    def auth_cookies(self) -> list[QNetworkCookie]:
+        return [
+            QNetworkCookie(cookie)
+            for cookie in self._cookies.values()
+            if self._is_auth_cookie(cookie)
+        ]
 
     def to_playwright_cookies(self) -> list[dict]:
         out: list[dict] = []
         for cookie in self._cookies.values():
-            domain = bytes(cookie.domain()).decode("utf-8", "ignore")
-            path = bytes(cookie.path()).decode("utf-8", "ignore") or "/"
-            name = bytes(cookie.name()).decode("utf-8", "ignore")
-            value = bytes(cookie.value()).decode("utf-8", "ignore")
+            domain = _cookie_text(cookie.domain())
+            path = _cookie_text(cookie.path()) or "/"
+            name = _cookie_text(cookie.name())
+            value = _cookie_text(cookie.value())
             item: dict = {
                 "name": name,
                 "value": value,
@@ -157,6 +230,27 @@ def local_storage_for_origin(state_path: Path, page_url: str) -> list[dict]:
                 item for item in raw_items if isinstance(item, dict) and item.get("name")
             )
     return items
+
+
+def clear_auth_cookies(profile: QWebEngineProfile, jar: SessionCookieJar) -> int:
+    """Remove cookies de autenticação inválidos/expirados do perfil e do jar."""
+    store = profile.cookieStore()
+    removed = 0
+    for cookie in jar.auth_cookies():
+        try:
+            store.deleteCookie(cookie)
+        except Exception:
+            log.exception("Falha ao apagar cookie auth no store")
+        key = (
+            _cookie_text(cookie.domain()),
+            _cookie_text(cookie.path()) or "/",
+            _cookie_text(cookie.name()),
+        )
+        if jar._cookies.pop(key, None) is not None:
+            removed += 1
+    if removed:
+        jar.changed.emit()
+    return removed
 
 
 def restore_profile_cookies(profile: QWebEngineProfile, state_path: Path) -> int:

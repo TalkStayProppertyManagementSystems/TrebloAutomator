@@ -5,6 +5,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings
 
+from treblo_app.app_log import (
+    DEFAULT_LOG_LEVEL,
+    DIAGNOSTIC_FORCE_HIGH,
+    LOG_LEVEL_HIGH,
+    normalize_log_level,
+)
 from treblo_app.ui.theme import DEFAULT_THEME, normalize_theme
 
 APP_NAME = "Treblo Automator"
@@ -133,15 +139,22 @@ class AppConfig:
 
     @property
     def cdp_url(self) -> str:
-        return str(
-            self._settings.value("cdp_url", "http://127.0.0.1:9222")
-            or "http://127.0.0.1:9222"
+        # Padrão 9333 = Chrome externo. 9222 fica reservado ao Qt WebEngine embutido.
+        raw = str(
+            self._settings.value("cdp_url", "http://127.0.0.1:9333")
+            or "http://127.0.0.1:9333"
         ).strip()
+        # Migra instalação antiga que usava a mesma porta do WebEngine (crash).
+        if raw.rstrip("/") in ("http://127.0.0.1:9222", "http://localhost:9222"):
+            raw = "http://127.0.0.1:9333"
+            self._settings.setValue("cdp_url", raw)
+            self._settings.sync()
+        return raw
 
     @cdp_url.setter
     def cdp_url(self, value: str) -> None:
         self._settings.setValue(
-            "cdp_url", (value or "http://127.0.0.1:9222").strip()
+            "cdp_url", (value or "http://127.0.0.1:9333").strip()
         )
         self._settings.sync()
 
@@ -190,6 +203,19 @@ class AppConfig:
     @theme.setter
     def theme(self, value: str) -> None:
         self._settings.setValue("appearance/theme", normalize_theme(value))
+        self._settings.sync()
+
+    @property
+    def log_level(self) -> str:
+        """Nível de log: baixo | medio | alto. Em diagnóstico forçado, retorna alto."""
+        if DIAGNOSTIC_FORCE_HIGH:
+            return LOG_LEVEL_HIGH
+        raw = str(self._settings.value("diagnostics/log_level", DEFAULT_LOG_LEVEL) or "")
+        return normalize_log_level(raw)
+
+    @log_level.setter
+    def log_level(self, value: str) -> None:
+        self._settings.setValue("diagnostics/log_level", normalize_log_level(value))
         self._settings.sync()
 
     def value(self, key: str, default=None):

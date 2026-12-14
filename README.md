@@ -25,6 +25,13 @@ powershell -ExecutionPolicy Bypass -File .\build_install.ps1
 
 O script compila o aplicativo com PyInstaller, instala em `%LOCALAPPDATA%\Programs\TrebloAutomator` e atualiza os atalhos do Windows.
 
+## Android (Companion)
+
+Player + login + notas/favoritos para Galaxy/Android. Sem Farm automático.
+
+- Projeto: [`android/`](android/README.md)
+- APK: `dist/TrebloCompanion-1.0.0-debug.apk`
+
 ## Especificação
 
 Documentação funcional e técnica em [`specs/`](specs/README.md).

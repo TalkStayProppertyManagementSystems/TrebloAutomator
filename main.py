@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import traceback
 from pathlib import Path
 
 
@@ -10,8 +11,8 @@ def _configure_webengine_env() -> None:
     # Não aplicar flags de privacidade/automação: Turnstile compara recursos,
     # Client Hints e User-Agent; alterações artificiais causam CAPTCHA em loop.
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--lang=pt-BR"
-    # Permite que o Playwright controle exatamente o Chromium embutido já
-    # autenticado, sem abrir outro navegador ou copiar credenciais.
+    # CDP do Qt WebEngine: só para exportar cookies/localStorage.
+    # Nunca conectar Playwright nesta porta (access violation). Chrome externo = 9333.
     os.environ.setdefault("QTWEBENGINE_REMOTE_DEBUGGING", "9222")
 
     if not getattr(sys, "frozen", False):
@@ -49,6 +50,12 @@ from PySide6.QtWebEngineCore import QWebEngineProfile  # noqa: F401
 from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from treblo_app.app_log import (
+    get_logger,
+    install_qt_logging,
+    log_path,
+    setup_logging,
+)
 from treblo_app.branding import brand_icon
 from treblo_app.config import AppConfig
 from treblo_app.ui.main_window import MainWindow
@@ -56,17 +63,31 @@ from treblo_app.ui.theme import stylesheet_for
 
 
 def main() -> int:
+    config = AppConfig()
+    log_file = setup_logging(config.log_level)
+    log = get_logger("treblo.main")
+    log.warning("=== Treblo Automator start ===")
+    log.info("python=%s frozen=%s", sys.version.split()[0], getattr(sys, "frozen", False))
+    log.info("executable=%s", sys.executable)
+    log.info("cwd=%s", Path.cwd())
+    log.info("log_file=%s", log_file)
+    log.info("theme=%s log_level=%s", config.theme, config.log_level)
+
     app = QApplication(sys.argv)
     app.setApplicationName("Treblo Automator")
     app.setOrganizationName("STribo")
+    install_qt_logging(app)
     icon = brand_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
-    app.setStyleSheet(stylesheet_for(AppConfig().theme))
+    app.setStyleSheet(stylesheet_for(config.theme))
+    log.debug("QApplication criado e stylesheet aplicado")
 
     try:
         import playwright  # noqa: F401
+        log.debug("Playwright importável")
     except ImportError:
+        log.error("Playwright ausente no pacote")
         QMessageBox.critical(
             None,
             "Dependência faltando",
@@ -75,11 +96,31 @@ def main() -> int:
         )
         return 1
 
-    window = MainWindow()
-    if not icon.isNull():
-        window.setWindowIcon(icon)
-    window.show()
-    return app.exec()
+    try:
+        log.info("Criando MainWindow…")
+        window = MainWindow()
+        if not icon.isNull():
+            window.setWindowIcon(icon)
+        log.info("MainWindow pronta; exibindo")
+        window.show()
+        log.warning("Entrando no event loop (app.exec)")
+        code = app.exec()
+        log.warning("Event loop encerrou com código=%s", code)
+        return int(code)
+    except Exception:
+        log.critical("Falha fatal na inicialização/execução:\n%s", traceback.format_exc())
+        try:
+            QMessageBox.critical(
+                None,
+                "Treblo Automator — falha",
+                "O aplicativo encontrou um erro e precisa fechar.\n"
+                f"Detalhes em:\n{log_path()}",
+            )
+        except Exception:
+            pass
+        return 1
+    finally:
+        log.warning("=== Treblo Automator end ===")
 
 
 if __name__ == "__main__":
